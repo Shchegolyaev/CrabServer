@@ -270,6 +270,7 @@ async fn restricts_administration_and_persists_filters() -> Result<()> {
             json!({
                 "action": "set",
                 "sets": {
+                    "MaxActiveTorrents": 7,
                     "DisableUpload": true,
                     "UseTrackerMirrors": false,
                     "TorrentsSavePath": "/private/example",
@@ -301,6 +302,7 @@ async fn restricts_administration_and_persists_filters() -> Result<()> {
         "EnableDebug",
         "ResponsiveMode",
         "SmartStart",
+        "MaxActiveTorrents",
         "TrackersListURL",
         "UseTrackerMirrors",
         "EnableWebTorrent",
@@ -318,6 +320,7 @@ async fn restricts_administration_and_persists_filters() -> Result<()> {
     fields["DisableUpload"] = json!(false);
     fields["ResponsiveMode"] = json!(true);
     fields["SmartStart"] = json!(true);
+    fields["MaxActiveTorrents"] = json!(1);
     assert_eq!(fields["DisablePEX"], false);
     fields["DisablePEX"] = json!(true);
     fields["CacheSize"] = json!(32 * MIB);
@@ -332,6 +335,7 @@ async fn restricts_administration_and_persists_filters() -> Result<()> {
         .error_for_status()?;
     let saved = server.query("/settings", json!({"action": "get"})).await?;
     assert_eq!(saved["CacheSize"], 32 * MIB);
+    assert_eq!(saved["MaxActiveTorrents"], 7);
     assert_eq!(saved["TMDBSettings"]["APIKey"], "hidden");
     assert_eq!(saved["TorrentsSavePath"], "/private/example");
     assert_eq!(saved["DisablePEX"], true);

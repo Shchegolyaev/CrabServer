@@ -1,5 +1,55 @@
 use super::*;
 
+#[tokio::test]
+async fn ram_cache_reserves_256_mib_by_request_and_respects_launch_limits() -> Result<()> {
+    use crabserver::metainfo::torrent_envelope;
+
+    // Only the metainfo is needed to exercise the real cache reservation.
+    let pieces = "12345678901234567890".repeat(300);
+    let info = format!(
+        "d6:lengthi{}e4:name8:demo.mp412:piece lengthi{}e6:pieces{}:{pieces}e",
+        300 * MIB,
+        MIB,
+        pieces.len()
+    );
+    let torrent = torrent_envelope(info.as_bytes(), &[]);
+    let dir = tempfile::tempdir()?;
+    for (flags, budget) in [
+        (&[][..], 256),
+        (&["--memory-mib", "32"], 32),
+        (&["--memory-mib", "4096"], 4096),
+    ] {
+        let server = Server::start(dir.path(), flags).await?;
+        let library = &server.app.library;
+        assert_eq!(library.args.memory_mib, budget);
+        if flags.is_empty() {
+            assert_eq!(library.settings().cache_size, 64 * MIB);
+            server
+                .post(
+                    "/settings",
+                    json!({"action": "set", "sets": {"CacheSize": 256 * MIB}}),
+                )
+                .await?
+                .error_for_status()?;
+        }
+        assert_eq!(library.settings().cache_size, 256 * MIB);
+        let item = server.upload(torrent.clone()).await?;
+        let hash = item["hash"].as_str().unwrap();
+        let active = library.acquire(hash).await?;
+        library.start(&active).await?;
+        let expected = u64::from(budget.min(256)) * MIB;
+        let report = server
+            .query("/cache", json!({"action": "get", "hash": hash}))
+            .await?;
+        assert_eq!(report["Capacity"], expected);
+        assert_eq!(library.engine.reserved_bytes(), expected);
+        library.remove(Some(hash), true).await?;
+        assert_eq!(library.engine.reserved_bytes(), 0);
+        server.stop().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn streaming_api_seek_parallel_and_restart() -> Result<()> {
     let len = (5 * MIB + 777) as usize;

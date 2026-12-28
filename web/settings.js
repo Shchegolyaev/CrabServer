@@ -333,6 +333,9 @@ function updateCache() {
   } else {
     limit.textContent = tr('Общий лимит оперативной памяти для кэша — ') + bytes(server.memory_mib * mib) + '.'
   }
+  if (!disk && server.admin && !server.embedded && (limited || server.memory_mib < 256)) {
+    limit.textContent += tr(' Лимит задаётся при запуске через --memory-mib или CRAB_MEMORY_MIB.')
+  }
   $('read-window').textContent =
     tr('Для чтения вперёд доступно до ') + part(ahead) + tr(' на поток. Предел — 1024 части раздачи.')
 }
@@ -878,7 +881,8 @@ function updateDraft(form) {
   if (form === $('catalogs')) updateCatalogStatus()
   if (form === gstForm) updateGstPreview()
 
-  const dirty = Object.keys(changes(form)).length > 0
+  const changed = Object.keys(changes(form))
+  const dirty = changed.length > 0
   form.classList.toggle('dirty', dirty)
   markTab(form)
   if (form === $('waf-settings')) firewall.toggleDraft()
@@ -895,7 +899,9 @@ function updateDraft(form) {
   const hint = footer.querySelector('[role=status]')
   if (busy) hint.textContent = tr('Сохраняем…')
   else if (server.read_only) hint.textContent = tr('Только чтение')
-  else if (dirty && (form === $('config') || form === $('network-settings'))) {
+  else if (changed.length === 1 && changed[0] === 'MaxActiveTorrents') {
+    hint.textContent = tr('Лимит применится сразу. Текущие просмотры продолжатся.')
+  } else if (dirty && (form === $('config') || form === $('network-settings'))) {
     hint.textContent = tr('Изменения могут прервать просмотр.')
   } else if (dirty) hint.textContent = tr('Есть несохранённые изменения')
   else if (form === gstForm) hint.textContent = tr('Изменения применятся при следующем запуске видео.')

@@ -56,7 +56,6 @@ impl Instance {
             return Err(INVALID_ARGUMENTS);
         }
         let mut args = Args::local(port, dir).map_err(|_| INVALID_ARGUMENTS)?;
-        args.memory_mib = 64;
         args.embedded = Some(host);
         match client {
             Client::Native => {}
@@ -245,7 +244,9 @@ mod tests {
         assert_eq!(current_port(), Ok(port));
         assert_eq!(start(0, path, None), Err(ALREADY_STARTED));
         assert!(http(port, "echo", "", 200).ends_with(crabserver::VERSION));
-        assert!(http(port, "version", "", 200).contains(r#""addresses":["127.0.0.1"]"#));
+        let version = http(port, "version", "", 200);
+        assert!(version.contains(r#""addresses":["127.0.0.1"]"#));
+        assert!(version.contains(r#""memory_mib":256"#));
         let player = "https://lampa.mx";
         http(port, "echo", player, 403);
         assert_eq!(stop(), Ok(0));

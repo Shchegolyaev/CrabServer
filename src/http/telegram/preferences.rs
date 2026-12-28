@@ -5,7 +5,7 @@ use super::{
     Session,
     dialog::{Action, Button, Lang, Reply},
 };
-use crate::config::{Args, MIB, Settings};
+use crate::config::{Args, MAX_ACTIVE_TORRENTS, MIB, Settings};
 
 fn preset(input: &str) -> Result<Value> {
     let lowercase = input.to_lowercase();
@@ -57,6 +57,7 @@ fn preset(input: &str) -> Result<Value> {
             let defaults = serde_json::to_value(Settings::default())?;
             for key in [
                 "CacheSize",
+                "MaxActiveTorrents",
                 "PreloadCache",
                 "ReaderReadAHead",
                 "ConnectionsLimit",
@@ -79,6 +80,7 @@ fn preset(input: &str) -> Result<Value> {
         let value: u64 = tokens.next().context("missing value")?.parse()?;
         let (field, value) = match key {
             "cache" if (1..=32768).contains(&value) => ("CacheSize", value * MIB),
+            "active" if value <= MAX_ACTIVE_TORRENTS as u64 => ("MaxActiveTorrents", value),
             "preload" if value <= 100 => ("PreloadCache", value),
             "ahead" if (5..=100).contains(&value) => ("ReaderReadAHead", value),
             "conn" | "connections" if (1..=512).contains(&value) => ("ConnectionsLimit", value),
@@ -94,12 +96,18 @@ fn preset(input: &str) -> Result<Value> {
 }
 
 fn summary(lang: Lang, args: &Args, settings: &Settings) -> String {
+    let limit = match settings.max_active_torrents {
+        0 => lang.t("по умолчанию", "default").to_owned(),
+        value => value.to_string(),
+    };
     format!(
-        "{} {} MiB · {} {} MiB\n{} {}% · {} {}%\n{} {} · {} {} s\n↓ {} KiB/s · ↑ {} KiB/s",
+        "{} {} MiB · {} {} MiB\n{} {}\n{} {}% · {} {}%\n{} {} · {} {} s\n↓ {} KiB/s · ↑ {} KiB/s",
         lang.t("Кэш", "Cache"),
         settings.cache_size / MIB,
         lang.t("доступно", "effective"),
         settings.capacity(args) / MIB,
+        lang.t("Лимит активных торрентов", "Active torrent limit"),
+        limit,
         lang.t("Предзагрузка", "Preload"),
         settings.preload_cache,
         lang.t("вперёд", "ahead"),
@@ -120,7 +128,7 @@ impl Session<'_> {
         if library.args.rdb {
             return Reply::text(info);
         }
-        Reply::text(format!("{info}\n\n/preset cache 128 preload 50"))
+        Reply::text(format!("{info}\n\n/preset cache 256 active 5"))
             .row(vec![
                 Button::command(lang.t("Просмотр", "Streaming"), "/preset streaming"),
                 Button::command(lang.t("Экономный", "Low memory"), "/preset low"),
@@ -148,8 +156,15 @@ impl Session<'_> {
             lang.t("Применить профиль?", "Apply profile?").to_owned(),
             summary(lang, &library.args, &next),
         ];
+        let mut limit_changed = false;
+        let mut other_changes = false;
         for (key, value) in patch.as_object().unwrap() {
             if current[key] != *value {
+                if key == "MaxActiveTorrents" {
+                    limit_changed = true;
+                } else {
+                    other_changes = true;
+                }
                 lines.push(format!("{key}  {} → {value}", current[key]));
             }
         }
@@ -158,13 +173,24 @@ impl Session<'_> {
                 lang.t("Настройки уже применены", "Already configured"),
             ));
         }
-        lines.push(
-            lang.t(
-                "Изменение сетевых параметров может прервать просмотр.",
-                "Changing network options may interrupt playback.",
-            )
-            .to_owned(),
-        );
+        if limit_changed && next.max_active_torrents > 0 {
+            lines.push(
+                lang.t(
+                    "Лишние свободные раздачи закроются. Временные исчезнут из списка.",
+                    "Excess idle torrents will close. Temporary ones will disappear from the list.",
+                )
+                .to_owned(),
+            );
+        }
+        if other_changes {
+            lines.push(
+                lang.t(
+                    "Изменение параметров кэша и сети может прервать просмотр.",
+                    "Changing cache or network settings may interrupt playback.",
+                )
+                .to_owned(),
+            );
+        }
         Ok(Reply::confirm(
             lang,
             lines.join("\n"),
@@ -183,14 +209,17 @@ mod tests {
             "TMDBSettings": {"APIKey":"hidden"},
             "DisableUpload":true
         }))?;
-        let next = original.update(preset("cache 128 ahead 75 conn 20 up 22")?)?;
+        let next = original.update(preset("cache 128 active 5 ahead 75 conn 20 up 22")?)?;
         assert_eq!(next.cache_size, 128 * MIB);
+        assert_eq!(next.max_active_torrents, 5);
         assert_eq!(next.reader_read_a_head, 75);
         assert_eq!(next.upload_rate_limit, 22);
         let reset = next.update(preset("default")?)?;
+        assert_eq!(reset.max_active_torrents, 0);
         assert_eq!(reset.tmdb_settings["APIKey"], "hidden");
         assert!(reset.disable_upload);
         assert!(preset("preload 101").is_err());
+        assert!(preset("active 65").is_err());
         assert!(preset("cache 128 unsupported 12").is_err());
         Ok(())
     }

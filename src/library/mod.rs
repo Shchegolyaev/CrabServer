@@ -1,3 +1,4 @@
+mod capacity;
 mod preload;
 mod status;
 pub(crate) mod tree;
@@ -24,8 +25,6 @@ use crate::{
 use preload::Preload;
 pub use status::Status;
 
-const MAX_ACTIVE_TORRENTS: usize = if crate::ROUTER_LITE { 2 } else { 64 };
-const MAX_ACTIVE_META: usize = if crate::ROUTER_LITE { 2 } else { 64 } * MIB as usize;
 pub(crate) const ACTIVE_LIMIT: &str = "too many active torrents";
 pub(crate) const METADATA_LIMIT: &str = "active metainfo budget exhausted";
 
@@ -107,6 +106,7 @@ pub struct Active {
     metadata_leases: Arc<()>,
     metadata_from_peers: bool,
     ready: Notify,
+    activated: Instant,
     touched: Mutex<Instant>,
     live: RwLock<Option<Arc<Live>>>,
     cancel: CancellationToken,
@@ -134,13 +134,15 @@ impl Active {
         if let Some(data) = meta {
             let _ = metadata.set(Ok(Arc::new(data)));
         }
+        let activated = Instant::now();
         Self {
             hash,
             metadata,
             metadata_leases: Arc::new(()),
             metadata_from_peers,
             ready: Notify::new(),
-            touched: Mutex::new(Instant::now()),
+            activated,
+            touched: Mutex::new(activated),
             live: RwLock::new(None),
             cancel: CancellationToken::new(),
             preload: Mutex::default(),
@@ -529,65 +531,6 @@ impl Library {
         Ok(active)
     }
 
-    /// Called under the edit lock. Only saved torrents can be reopened after
-    /// deactivation. A scan must not discard temporary entries or interrupt readers.
-    async fn reserve_capacity(&self, hash: &str, addition: Option<&Metadata>) -> Result<()> {
-        let mut total = addition.map_or(0, Metadata::memory_bytes);
-        let mut count = 0;
-        for entry in self.entries.read().values() {
-            if let Some(active) = &entry.active
-                && active.hash != hash
-            {
-                count += 1;
-                total += active.metadata_bytes();
-            }
-        }
-        if count < MAX_ACTIVE_TORRENTS && total <= MAX_ACTIVE_META {
-            return Ok(());
-        }
-
-        let closing = {
-            let mut items = self.entries.write();
-            let mut idle = Vec::new();
-            for entry in items.values_mut() {
-                if entry.saved
-                    && let Some(active) = &entry.active
-                    && active.hash != hash
-                    && Arc::strong_count(active) == 1
-                    && active.idle()
-                    && !active.metadata_in_use()
-                {
-                    let touched = *active.touched.lock();
-                    idle.push((touched, active.metadata_bytes(), entry));
-                }
-            }
-            idle.sort_unstable_by_key(|(touched, _, _)| *touched);
-
-            // Plan the entire eviction before changing anything. A request
-            // that cannot fit even then must leave the current entries alone.
-            let mut needed = 0;
-            for (_, bytes, _) in &idle {
-                count -= 1;
-                total -= bytes;
-                needed += 1;
-                if count < MAX_ACTIVE_TORRENTS && total <= MAX_ACTIVE_META {
-                    break;
-                }
-            }
-            ensure!(count < MAX_ACTIVE_TORRENTS, CapacityError(ACTIVE_LIMIT));
-            ensure!(total <= MAX_ACTIVE_META, CapacityError(METADATA_LIMIT));
-            idle.into_iter()
-                .take(needed)
-                .filter_map(|(_, _, entry)| entry.deactivate())
-                .collect::<Vec<_>>()
-        };
-        self.changed();
-        for active in closing {
-            active.close().await;
-        }
-        Ok(())
-    }
-
     async fn resolve(&self, active: Arc<Active>, record: Record) {
         let _pending = PendingResolution(&active);
         let settings = self.settings();
@@ -854,7 +797,17 @@ impl Library {
         let reset_preload = old.preload_cache != next.preload_cache
             || old.adaptive_preload != next.adaptive_preload
             || old.smart_start != next.smart_start;
+        let active_limit = next.max_active_torrents;
         self.settings.send_replace(Arc::new(next));
+        if active_limit != old.max_active_torrents {
+            let closing = self.trim_active(active_limit);
+            if !closing.is_empty() {
+                self.changed();
+                for active in closing {
+                    active.close().await;
+                }
+            }
+        }
         if reset_cache {
             let lives: Vec<_> = self
                 .entries
@@ -901,7 +854,9 @@ impl Library {
     pub async fn expire(&self) {
         let _edit = self.edits.lock().await;
         self.engine.expire_peers();
-        let timeout = self.settings().timeout();
+        let settings = self.settings();
+        let timeout = settings.timeout();
+        let mut active_count = 0;
         let mut closing = Vec::new();
         let mut disconnected = Vec::new();
         self.entries.write().retain(|_, entry| {
@@ -909,16 +864,19 @@ impl Library {
                 if Arc::strong_count(active) > 1 || !active.idle() {
                     active.touch();
                 } else if active.touched.lock().elapsed() >= timeout {
-                    if active.metadata_in_use() {
-                        disconnected.extend(active.take_live());
-                        return true;
+                    if !active.metadata_in_use() {
+                        closing.extend(entry.deactivate());
+                        return entry.saved;
                     }
-                    closing.extend(entry.deactivate());
-                    return entry.saved;
+                    disconnected.extend(active.take_live());
                 }
+                active_count += 1;
             }
             true
         });
+        if active_count > settings.active_torrent_limit() {
+            closing.extend(self.trim_active(settings.max_active_torrents));
+        }
         if !closing.is_empty() || !disconnected.is_empty() {
             self.changed();
             for live in disconnected {
@@ -954,7 +912,7 @@ fn fill_record(record: &mut Record, metadata: &Metadata) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Active, Args, Labels, Library, MAX_ACTIVE_TORRENTS, PendingResolution, Source};
+    use super::{Active, Args, Labels, Library, PendingResolution, Source};
     use crate::metainfo::torrent_envelope;
     use anyhow::Result;
 
@@ -972,7 +930,8 @@ mod tests {
         args.offline = true;
         let library = Library::open(args)?;
         let mut held = Vec::new();
-        for index in 0..MAX_ACTIVE_TORRENTS {
+        let limit = library.settings().active_torrent_limit();
+        for index in 0..limit {
             held.push(
                 library
                     .add(source(index)?, Labels::default(), index != 0)
@@ -984,7 +943,7 @@ mod tests {
         let ticket_hash = ticket.hash.clone();
         let lease = ticket.retain_metadata();
         drop(ticket);
-        let next = source(MAX_ACTIVE_TORRENTS)?;
+        let next = source(limit)?;
         let hash = next.hash.clone();
         assert!(library.add(next, Labels::default(), true).await.is_err());
         assert!(!library.contains(&hash));
@@ -992,14 +951,69 @@ mod tests {
         assert!(library.active(&temporary).is_some());
 
         drop(lease);
-        library
-            .add(source(MAX_ACTIVE_TORRENTS)?, Labels::default(), true)
-            .await?;
+        library.add(source(limit)?, Labels::default(), true).await?;
         assert!(library.status(&ticket_hash).unwrap().in_database());
         assert!(library.active(&temporary).is_some());
         for reader in held {
             assert_eq!(reader.metadata().await?.hash, reader.hash);
         }
+        library.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lowering_active_limit_waits_for_readers_and_playback_links() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut args = Args::local(0, directory.path())?;
+        args.offline = true;
+        let library = Library::open(args)?;
+        let ticket = library.add(source(1)?, Labels::default(), false).await?;
+        let ticket_hash = ticket.hash.clone();
+        let lease = ticket.retain_metadata();
+        drop(ticket);
+        let reader = library.add(source(2)?, Labels::default(), true).await?;
+        let saved_hash = reader.hash.clone();
+        let patch = serde_json::json!({"MaxActiveTorrents": 1});
+        library.update_settings(Some(patch)).await?;
+        let next = source(3)?;
+        let hash = next.hash.clone();
+        let result = library.add(next, Labels::default(), false).await;
+        assert!(result.is_err());
+        assert!(!library.contains(&hash));
+        assert!(library.active(&ticket_hash).is_some());
+        assert_eq!(reader.metadata().await?.hash, saved_hash);
+
+        drop(lease);
+        library.expire().await;
+        assert!(!library.contains(&ticket_hash));
+        assert!(library.active(&saved_hash).is_some());
+        drop(reader);
+        library.add(source(3)?, Labels::default(), false).await?;
+        assert!(library.status(&saved_hash).unwrap().in_database());
+        assert!(library.active(&hash).is_some());
+        library.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_metainfo_cannot_discard_a_temporary_torrent() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut args = Args::local(0, directory.path())?;
+        args.offline = true;
+        let library = Library::open(args)?;
+        let patch = serde_json::json!({"MaxActiveTorrents": 1});
+        library.update_settings(Some(patch)).await?;
+        let temporary = library.add(source(1)?, Labels::default(), false).await?;
+        let hash = temporary.hash.clone();
+        drop(temporary);
+
+        // Model a chunk map larger than the metainfo budget without
+        // allocating the map or downloading any pieces.
+        let mut oversized = source(2)?;
+        oversized.metadata.as_mut().unwrap().total = 9 * 1024_u64.pow(4);
+        let result = library.add(oversized, Labels::default(), false).await;
+        assert_eq!(result.err().unwrap().to_string(), super::METADATA_LIMIT);
+        assert!(library.active(&hash).is_some());
         library.shutdown().await;
         Ok(())
     }

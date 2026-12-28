@@ -183,6 +183,9 @@ const englishStrings = Object.freeze({
   'Размер кэша': 'Cache size',
   'МиБ': 'MiB',
   'Чтение вперёд': 'Read ahead',
+  'Лимит активных торрентов': 'Active torrent limit',
+  'От 1 до 64. При достижении лимита новый торрент заменяет самый старый из свободных. Временный исчезнет, сохранённый останется в библиотеке. 0 — стандартный режим без вытеснения временных торрентов.':
+    'Choose 1 to 64. At the limit, a new torrent replaces the oldest idle one. Temporary torrents disappear, while saved torrents stay in the library. Set 0 to keep the default behavior and protect temporary torrents.',
   'Где хранить кэш': 'Cache location',
   'Оперативная память': 'Memory',
   'Накопитель': 'Disk',
@@ -814,6 +817,8 @@ const englishStrings = Object.freeze({
   'Доступно только ': 'Only ',
   '. Для большего кэша выберите накопитель.': ' available. Choose disk for a larger cache.',
   'Общий лимит оперативной памяти для кэша — ': 'Total RAM budget for the cache is ',
+  ' Лимит задаётся при запуске через --memory-mib или CRAB_MEMORY_MIB.':
+    ' Set this limit at startup with --memory-mib or CRAB_MEMORY_MIB.',
   'Для чтения вперёд доступно до ': 'Read ahead can use up to ',
   ' на поток. Предел — 1024 части раздачи.': ' per stream, limited to 1024 torrent pieces.',
   'Для подключения нужен хотя бы один доступный протокол.': 'Enable at least one available protocol to connect.',
@@ -910,6 +915,8 @@ const englishStrings = Object.freeze({
   'Пропущено правил при чтении — ': 'Skipped rules · ',
   'Сохраняем…': 'Saving…',
   'Изменения могут прервать просмотр.': 'These changes may interrupt playback.',
+  'Лимит применится сразу. Текущие просмотры продолжатся.':
+    'The limit takes effect immediately. Current streams will keep playing.',
   'Есть несохранённые изменения': 'Unsaved changes',
   'Изменения применятся при следующем запуске видео.': 'Changes take effect the next time you play a video.',
   'Настройки сброшены': 'Settings reset',

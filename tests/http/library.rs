@@ -1,5 +1,88 @@
 use super::*;
 
+#[tokio::test]
+async fn active_limit_replaces_oldest_magnets_and_keeps_saved_torrents_reopenable() -> Result<()> {
+    use crabserver::metainfo::torrent_envelope;
+
+    let dir = tempfile::tempdir()?;
+    let server = Server::start(dir.path(), &[]).await?;
+    let set_limit = |limit| json!({"action": "set", "sets": {"MaxActiveTorrents": limit}});
+    let defaults = server
+        .query("/settings", json!({"action": "defaults"}))
+        .await?;
+    assert_eq!(defaults["MaxActiveTorrents"], 0);
+    server
+        .post("/settings", set_limit(2))
+        .await?
+        .error_for_status()?;
+    for limit in [-1, 65] {
+        let response = server.post("/settings", set_limit(limit)).await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let first = "1".repeat(40);
+    let second = "2".repeat(40);
+    for hash in [&first, &second] {
+        let add = json!({
+            "action": "add",
+            "link": format!("magnet:?xt=urn:btih:{hash}"),
+            "save_to_db": false
+        });
+        let item = server.query("/torrents", add).await?;
+        assert_eq!(item["hash"], *hash);
+    }
+    // Looking at the first torrent again must not move it to the back of the queue.
+    server
+        .query("/torrents", json!({"action": "get", "hash": first}))
+        .await?;
+    let file = |id| {
+        let info = format!(
+            "d6:lengthi5e4:name7:{id}.mp412:piece lengthi16384e6:pieces20:12345678901234567890e"
+        );
+        torrent_envelope(info.as_bytes(), &[])
+    };
+    let third = server.upload(file(333)).await?;
+    let third_hash = third["hash"].as_str().unwrap();
+    let library = &server.app.library;
+    assert!(!library.contains(&first));
+    assert!(library.active(&second).is_some());
+    server.upload(file(333)).await?;
+    assert!(library.active(&second).is_some());
+    let fourth = server.upload(file(444)).await?;
+    let fourth_hash = fourth["hash"].as_str().unwrap();
+    assert!(!library.contains(&second));
+
+    server
+        .post("/settings", set_limit(1))
+        .await?
+        .error_for_status()?;
+    assert!(library.status(third_hash).unwrap().in_database());
+    assert!(library.active(fourth_hash).is_some());
+    server.stop().await?;
+
+    let server = Server::start(dir.path(), &[]).await?;
+    let stored = server.query("/settings", json!({"action": "get"})).await?;
+    assert_eq!(stored["MaxActiveTorrents"], 1);
+    for hash in [fourth_hash, third_hash] {
+        let item = server
+            .query("/torrents", json!({"action": "get", "hash": hash}))
+            .await?;
+        assert_eq!(item["stat"], 3);
+    }
+    let library = &server.app.library;
+    assert_eq!(library.list().len(), 2);
+    assert!(library.status(fourth_hash).unwrap().in_database());
+    assert!(library.active(third_hash).is_some());
+    server
+        .post("/settings", set_limit(0))
+        .await?
+        .error_for_status()?;
+    library.acquire(fourth_hash).await?;
+    assert!(library.active(third_hash).is_some());
+    assert!(library.active(fourth_hash).is_some());
+    server.stop().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn temporary_magnet_updates_its_category_when_episode_files_arrive() -> Result<()> {
     use crabserver::metainfo::Metadata;
@@ -193,13 +276,32 @@ async fn scanning_more_than_64_saved_torrents_keeps_playback_and_reopens_idle_en
         .await?;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     drop(held);
-    server.client.get(url).send().await?.error_for_status()?;
+    server.client.get(&url).send().await?.error_for_status()?;
     let reopened = library.acquire(&hashes[0]).await?;
     assert_eq!(reopened.metadata().await?.name, "100.mp4");
     drop(reopened);
+
+    // A smaller limit releases idle slots without interrupting a live reader.
+    let settings = json!({"action": "set", "sets": {"MaxActiveTorrents": 1}});
+    server
+        .post("/settings", settings)
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        library
+            .list()
+            .iter()
+            .filter(|item| !item.in_database())
+            .count(),
+        1
+    );
+    let busy = server.client.get(&url).send().await?;
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
     let next = reader.read(&mut bytes).await?;
     assert_eq!(bytes[..next], data(first, next));
     drop(reader);
+    server.client.get(url).send().await?.error_for_status()?;
+    assert_eq!(library.engine.reserved_bytes(), 0);
     server.stop().await?;
     seed.session.stop().await;
     Ok(())

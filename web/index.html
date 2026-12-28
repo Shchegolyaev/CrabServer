@@ -802,6 +802,24 @@
                     </div>
                   </div>
                   <p class="hint" id="read-window"></p>
+                  <div class="active-limit" data-admin>
+                    <label for="num-MaxActiveTorrents">Лимит активных торрентов</label>
+                    <div class="value-field stepper">
+                      <input
+                        id="num-MaxActiveTorrents"
+                        name="MaxActiveTorrents"
+                        type="number"
+                        inputmode="numeric"
+                        min="0"
+                        max="64"
+                        aria-describedby="active-limit-hint"
+                        required
+                      />
+                    </div>
+                    <p class="hint" id="active-limit-hint">
+                      От 1 до 64. При достижении лимита новый торрент заменяет самый старый из свободных. Временный исчезнет, сохранённый останется в библиотеке. 0 — стандартный режим без вытеснения временных торрентов.
+                    </p>
+                  </div>
                 </fieldset>
 
                 <div class="cache-side">

@@ -11,8 +11,10 @@ use serde_json::Value;
 
 pub const MIB: u64 = 1024 * 1024;
 pub const MAX_META: usize = if crate::ROUTER_LITE { 1 } else { 8 } * MIB as usize;
+pub(crate) const MAX_ACTIVE_TORRENTS: usize = 64;
 pub(crate) const MAX_TRACKERS: usize = if crate::ROUTER_LITE { 8 } else { 64 };
 pub const LITE_CACHE_MIB: u32 = 8;
+const LITE_ACTIVE_TORRENTS: usize = 2;
 pub const LITE_READERS: u16 = 2;
 pub const LITE_PEERS: usize = 6;
 
@@ -298,7 +300,7 @@ pub struct Args {
     #[arg(
         long,
         env = "CRAB_MEMORY_MIB",
-        default_value_t = if crate::ROUTER_LITE { LITE_CACHE_MIB } else { 128 },
+        default_value_t = if crate::ROUTER_LITE { LITE_CACHE_MIB } else { 256 },
         value_parser = clap::value_parser!(u32).range(1..=32768)
     )]
     pub memory_mib: u32,
@@ -557,6 +559,7 @@ pub struct Indexer {
 #[serde(default, rename_all = "PascalCase")]
 pub struct Settings {
     pub cache_size: u64,
+    pub max_active_torrents: usize,
     pub reader_read_a_head: u32,
     pub preload_cache: u32,
     pub adaptive_preload: bool,
@@ -632,6 +635,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             cache_size: 64 * MIB,
+            max_active_torrents: 0,
             reader_read_a_head: 95,
             preload_cache: 50,
             adaptive_preload: cfg!(target_os = "android"),
@@ -692,6 +696,7 @@ impl Settings {
         if crate::ROUTER_LITE {
             self.use_disk = false;
             self.cache_size = self.capacity(args);
+            self.max_active_torrents = self.max_active_torrents.min(LITE_ACTIVE_TORRENTS);
             self.connections_limit = self.connections_limit.min(LITE_PEERS);
             self.disable_tcp = false;
             self.disable_utp = true;
@@ -788,6 +793,10 @@ impl Settings {
             "invalid CacheSize"
         );
         ensure!(
+            self.max_active_torrents <= MAX_ACTIVE_TORRENTS,
+            "MaxActiveTorrents must be between 0 and {MAX_ACTIVE_TORRENTS}"
+        );
+        ensure!(
             self.connections_limit <= 512,
             "ConnectionsLimit is too high"
         );
@@ -868,6 +877,14 @@ impl Settings {
         Duration::from_secs(self.torrent_disconnect_timeout)
     }
 
+    pub(crate) fn active_torrent_limit(&self) -> usize {
+        match self.max_active_torrents {
+            0 if crate::ROUTER_LITE => LITE_ACTIVE_TORRENTS,
+            0 => MAX_ACTIVE_TORRENTS,
+            limit => limit,
+        }
+    }
+
     /// A magnet can need an additional round of peer discovery before playback.
     pub(crate) fn metadata_timeout(&self) -> Duration {
         self.timeout()
@@ -900,6 +917,7 @@ mod tests {
         assert_eq!((args.memory_mib, args.max_readers), (8, 2));
         let mut settings = Settings {
             use_disk: true,
+            max_active_torrents: 64,
             enable_webtorrent: true,
             enable_bonjour: true,
             enable_dlna: true,
@@ -908,6 +926,7 @@ mod tests {
         };
         settings.apply_host_limits(&args);
         assert_eq!(settings.cache_size, 8 * MIB);
+        assert_eq!(settings.active_torrent_limit(), 2);
         assert_eq!(settings.connections_limit, 6);
         assert_eq!(settings.default_trackers.lines().count(), 4);
         assert!(settings.disable_utp && settings.disable_upload && settings.disable_upnp);
@@ -1026,6 +1045,7 @@ mod tests {
         let value = serde_json::to_value(Settings::default()).unwrap();
         assert_eq!(value["ReaderReadAHead"], 95);
         assert_eq!(value["CacheSize"], 64 * MIB);
+        assert_eq!(value["MaxActiveTorrents"], 0);
         assert_eq!(value["DisableDHT"], false);
         assert_eq!(value["DisableUpload"], false);
         assert_eq!(value["UseTrackerMirrors"], true);

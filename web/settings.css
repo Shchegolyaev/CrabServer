@@ -435,6 +435,26 @@
   font-weight: 530;
 }
 
+.active-limit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding-top: var(--prefs-section);
+  border-top: 1px solid var(--line);
+  font-size: var(--prefs-label);
+  font-weight: 530;
+}
+
+.active-limit .stepper {
+  width: 126px;
+}
+
+.active-limit .hint {
+  flex-basis: 100%;
+}
+
 #view-settings.simple .cache-tuning .range-control {
   grid-template-columns: minmax(0, 1fr) max-content;
 }

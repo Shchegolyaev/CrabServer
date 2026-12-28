@@ -71,6 +71,19 @@ class InstallerTests(unittest.TestCase):
         manual = (SCRIPTS.parent / "docs/linux.md").read_text(encoding="utf-8")
         self.assertIn(install.UNIT, manual)
 
+    def test_cache_budget_defaults_to_256_and_preserves_existing_limits(self):
+        self.assertEqual(install.Settings().memory, 256)
+        for env, expected in (
+            ({}, 256),
+            ({"CRAB_MEMORY_MIB": "128"}, 128),
+            ({"CRAB_MEMORY_MIB": "4096"}, 4096),
+        ):
+            with self.subTest(env=env):
+                settings = install.Settings.load(env, True)
+                self.assertEqual(settings.memory, expected)
+                compose = install.compose_yaml(settings, "crabserver-local:0")
+                self.assertIn(f'CRAB_MEMORY_MIB: "{expected}"', compose)
+
     @patch("sys.maxsize", 2**63 - 1)
     def test_64_bit_architectures(self):
         targets = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}

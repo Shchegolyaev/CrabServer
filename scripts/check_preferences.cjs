@@ -84,6 +84,48 @@ async function checkSmartStart(page, { address, request }) {
   assert.equal((await request('/settings', { action: 'get' })).SmartStart, false)
 }
 
+async function checkLimits(page, { address, request }) {
+  await page.goto(address + '/#settings/general')
+  const limit = page.locator('[name=MaxActiveTorrents]')
+  const slider = page.locator('[data-for=CacheSize]')
+  await limit.waitFor()
+  assert.equal(await limit.inputValue(), '0')
+  assert.equal(await slider.getAttribute('max'), '256')
+  await limit.fill('65')
+  assert.ok(await limit.evaluate(input => input.validity.rangeOverflow))
+  await limit.fill('3')
+  assert.match(await page.textContent('#config .settings-footer [role=status]'), /Текущие просмотры продолжатся/)
+  await slider.press('End')
+  await save(page, 'config')
+  const saved = await request('/settings', { action: 'get' })
+  assert.equal(saved.MaxActiveTorrents, 3)
+  assert.equal(saved.CacheSize, 256 * 1024 * 1024)
+  await page.reload()
+  await limit.waitFor()
+  assert.equal(await limit.inputValue(), '3')
+  assert.equal(await slider.inputValue(), '256')
+  assert.match(await page.textContent('#cache-total'), /^256 /)
+
+  await limit.fill('0')
+  await page.locator('[name=CacheSize]').fill('64')
+  await save(page, 'config')
+  assert.equal((await request('/settings', { action: 'get' })).MaxActiveTorrents, 0)
+}
+
+async function checkMemoryOverride(page, { address }) {
+  await page.goto(address + '/#settings/general')
+  const slider = page.locator('[data-for=CacheSize]')
+  await slider.waitFor()
+  assert.equal(await slider.getAttribute('max'), '128')
+  assert.match(await page.textContent('#limit'), /CRAB_MEMORY_MIB/)
+  await page.locator('[name=CacheSize]').fill('256')
+  assert.match(await page.textContent('#cache-total'), /^128 /)
+  await page.locator('.cache-choices label').last().click()
+  assert.match(await page.textContent('#cache-total'), /^256 /)
+  assert.doesNotMatch(await page.textContent('#limit'), /CRAB_MEMORY_MIB/)
+  await page.click('#config .settings-footer .cancel')
+}
+
 async function checkBatchUpload(page, { address, request }) {
   const file = (id, valid) => {
     const torrent = 'd4:infod6:lengthi5e4:name7:' + id +
@@ -142,13 +184,22 @@ async function main() {
       await withServer(['--offline', '--lan'], async server => {
         await checkBonjour(page, server)
         await checkSmartStart(page, server)
+        await checkLimits(page, server)
         await checkBatchUpload(page, server)
         await checkMovento(page, server)
       })
-      const args = ['--offline', '--lan', '--mdns-hostname', 'Cinema.local', '--mdns-interface', 'en0']
-      await withServer(args, server => checkStartup(page, server))
+      const args = [
+        '--offline', '--lan',
+        '--mdns-hostname', 'Cinema.local',
+        '--mdns-interface', 'en0',
+        '--memory-mib', '128',
+      ]
+      await withServer(args, async server => {
+        await checkStartup(page, server)
+        await checkMemoryOverride(page, server)
+      })
       assert.deepEqual(errors, [])
-      console.log(engine.name(), 'Bonjour, startup overrides, Smart start, batch uploads and Movento link OK')
+      console.log(engine.name(), 'Bonjour, startup overrides, Smart start, limits, batch uploads and Movento link OK')
     } finally {
       await browser.close()
     }

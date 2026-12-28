@@ -743,7 +743,7 @@ function updateTelemetry() {
   $('about-power').className = enabled ? 'btn' : 'btn primary'
   $('about-shutdown').hidden = !canControl
 
-  const max = Math.max(1, (server.memory_mib || 128) * mib)
+  const max = Math.max(1, (server.memory_mib || 256) * mib)
   $('usage-label').textContent = server.use_disk ? tr('Диск') : tr('Кэш')
   $('usage').textContent = server.use_disk
     ? bytes(server.cache_bytes)
@@ -1574,7 +1574,7 @@ function updateAbout() {
   else if (server.hls) guideText += tr(' Доступен HLS через FFmpeg.')
   $('guide').textContent = guideText
 
-  const max = Math.max(1, (server.memory_mib || 128) * mib)
+  const max = Math.max(1, (server.memory_mib || 256) * mib)
   $('about-cache-mode').textContent = server.use_disk ? tr('Временный файл на диске') : tr('Оперативная память (RAM)')
   $('about-cache-used').textContent = server.use_disk
     ? bytes(server.cache_bytes)

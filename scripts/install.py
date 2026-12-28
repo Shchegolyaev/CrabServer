@@ -873,7 +873,7 @@ class Settings:
     port: int = 8090
     address: str = LOCAL
     vps_host: str = ""
-    memory: int = 128
+    memory: int = 256
     media: str = "direct"
     auth: bool = False
     autostart: bool = True
@@ -932,7 +932,7 @@ class Settings:
             http_players=env.get("CRAB_INSTALLER_HTTP_PLAYERS", ""),
             player_origins=tuple(filter(None, env.get("CRAB_PLAYER_ORIGIN", "").split(","))),
             webroot=env.get("CRAB_INSTALLER_WEBROOT", ""),
-            memory=int(env.get("CRAB_MEMORY_MIB", 128)),
+            memory=int(env.get("CRAB_MEMORY_MIB", cls.memory)),
             max_readers=int(readers),
             media=media,
             auth=boolean(env.get("CRAB_HTTPAUTH", "false")),

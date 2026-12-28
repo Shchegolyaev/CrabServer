@@ -162,6 +162,18 @@ pub(super) fn request(path: &str) -> Option<Value> {
                     "type": "object",
                     "example": {"CacheSize": 67108864, "PreloadCache": 50},
                     "properties": {
+                        "MaxActiveTorrents": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": crate::config::MAX_ACTIVE_TORRENTS,
+                            "default": 0,
+                            "description": "Только для администратора. При достижении лимита сервер закрывает самую старую свободную раздачу. Ноль сохраняет стандартное поведение."
+                        },
+                        "CacheSize": {
+                            "type": "integer",
+                            "default": 67108864,
+                            "description": "Размер кэша одной раздачи в байтах. Общий бюджет в RAM задаётся при запуске сервера."
+                        },
                         "EnableBonjour": {"type": "boolean"},
                         "FriendlyName": {"type": "string"},
                         "MDNSHostname": {
