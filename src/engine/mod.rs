@@ -73,6 +73,38 @@ fn dht_config(args: &Args, settings: &Settings) -> Option<DhtSessionConfig> {
     })
 }
 
+fn peer_listener(args: &Args, settings: &Settings) -> Option<ListenerOptions> {
+    if args.offline && args.torrentaddr.is_none() {
+        return None;
+    }
+
+    let mode = if settings.disable_tcp {
+        ListenerMode::UtpOnly
+    } else if settings.disable_utp || args.offline || args.proxyurl.is_some() {
+        ListenerMode::TcpOnly
+    } else {
+        ListenerMode::TcpAndUtp
+    };
+    let addr = args
+        .torrentaddr
+        .unwrap_or_else(|| SocketAddr::from((Ipv6Addr::UNSPECIFIED, settings.peers_listen_port)));
+    let mut listener = ListenerOptions {
+        listen_addr: addr,
+        ipv4_only: !settings.enable_ipv6,
+        mode,
+        enable_upnp_port_forwarding: !settings.disable_upnp && !args.offline,
+        max_pending_incoming_handshake_checks: if crate::ROUTER_LITE { 4 } else { 32 },
+        ..Default::default()
+    };
+
+    if mode.utp_enabled() {
+        // The peer writer already batches block requests. Holding a short
+        // batch until the previous ACK arrives can leave the seed idle.
+        listener.utp_opts.get_or_insert_default().disable_nagle = true;
+    }
+    Some(listener)
+}
+
 impl Engine {
     pub fn new(args: Arc<Args>) -> Self {
         Self {
@@ -101,25 +133,6 @@ impl Engine {
         if let Some(session) = current.as_ref() {
             return Ok(session.clone());
         }
-        let mode = if settings.disable_tcp {
-            ListenerMode::UtpOnly
-        } else if settings.disable_utp || self.args.offline || self.args.proxyurl.is_some() {
-            ListenerMode::TcpOnly
-        } else {
-            ListenerMode::TcpAndUtp
-        };
-        let addr = self.args.torrentaddr.unwrap_or_else(|| {
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, settings.peers_listen_port))
-        });
-        let listen =
-            (!self.args.offline || self.args.torrentaddr.is_some()).then_some(ListenerOptions {
-                listen_addr: addr,
-                ipv4_only: !settings.enable_ipv6,
-                mode,
-                enable_upnp_port_forwarding: !settings.disable_upnp && !self.args.offline,
-                max_pending_incoming_handshake_checks: if crate::ROUTER_LITE { 4 } else { 32 },
-                ..Default::default()
-            });
         let options = SessionOptions {
             dht: dht_config(&self.args, settings),
             disable_trackers: self.args.offline,
@@ -136,13 +149,13 @@ impl Engine {
             disable_upload: settings.disable_upload,
             peer_limit: Some(settings.connections_limit),
             runtime_worker_threads: Some(self.readers.io_slots()),
-            listen,
+            listen: peer_listener(&self.args, settings),
             connect: Some(ConnectionOptions {
                 proxy_url: self.args.proxyurl.clone(),
                 enable_tcp: !settings.disable_tcp,
                 peer_opts: Some(PeerConnectionOptions {
-                    // The engine starts at 48 blocks and grows the queue
-                    // only for peers that deliver them fast enough.
+                    // The streaming scheduler adapts each peer's request
+                    // window to its delivery rate, up to this ceiling.
                     max_request_window: Some(if crate::ROUTER_LITE { 32 } else { 256 }),
                     connect_timeout: Some(Duration::from_secs(8)),
                     read_write_timeout: Some(Duration::from_secs(30)),
@@ -273,6 +286,50 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utp_sends_short_requests_without_waiting_for_an_ack() -> Result<()> {
+        let args = Args::local(0, ".")?;
+        for disable_tcp in [false, true] {
+            let settings = Settings {
+                disable_tcp,
+                ..Default::default()
+            };
+            let listener = peer_listener(&args, &settings).unwrap();
+            assert_eq!(listener.mode.tcp_enabled(), !disable_tcp);
+            assert!(listener.mode.utp_enabled());
+            assert!(listener.utp_opts.is_some_and(|opts| opts.disable_nagle));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tcp_only_and_offline_sessions_do_not_configure_utp() -> Result<()> {
+        let mut args = Args::local(0, ".")?;
+        let mut settings = Settings {
+            disable_utp: true,
+            ..Default::default()
+        };
+        let listener = peer_listener(&args, &settings).unwrap();
+        assert!(matches!(listener.mode, ListenerMode::TcpOnly));
+        assert!(listener.utp_opts.is_none());
+
+        settings.disable_utp = false;
+        args.proxyurl = Some("socks5://127.0.0.1:1080".into());
+        let listener = peer_listener(&args, &settings).unwrap();
+        assert!(matches!(listener.mode, ListenerMode::TcpOnly));
+        assert!(listener.utp_opts.is_none());
+
+        args.proxyurl = None;
+        args.offline = true;
+        assert!(peer_listener(&args, &settings).is_none());
+
+        args.torrentaddr = Some("127.0.0.1:0".parse()?);
+        let listener = peer_listener(&args, &settings).unwrap();
+        assert!(matches!(listener.mode, ListenerMode::TcpOnly));
+        assert!(listener.utp_opts.is_none());
+        Ok(())
+    }
 
     #[test]
     fn explicit_dht_bootstrap_never_adds_public_nodes() -> Result<()> {
