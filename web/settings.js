@@ -743,6 +743,7 @@ function updateGstPreview() {
   fields.HardwareAcceleration.disabled = server.read_only || !gpu || !encoder
   fields.HardwareDecoding.disabled = server.read_only || !gpu || !caps.videotoolbox_decode
   fields.X264Ultrafast.disabled = server.read_only || !caps.x264
+  fields.MpegTS.disabled = server.read_only || !caps.ts_muxer
 }
 
 function prepareGst() {

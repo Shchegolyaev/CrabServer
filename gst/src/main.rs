@@ -20,10 +20,13 @@ fn installed(name: &str) -> bool {
     gst::ElementFactory::find(name).is_some()
 }
 
+fn handles(element: &str, caps: &gst::Caps) -> bool {
+    gst::ElementFactory::find(element).is_some_and(|e| e.can_sink_any_caps(caps))
+}
+
 fn remux_supported(parser: &str, media_type: &str) -> bool {
     let caps = gst::Caps::builder(media_type).build();
-    installed(parser)
-        && gst::ElementFactory::find("mp4mux").is_some_and(|mux| mux.can_sink_any_caps(&caps))
+    installed(parser) && handles("mp4mux", &caps)
 }
 
 fn check() -> Result<()> {
@@ -54,6 +57,13 @@ fn check() -> Result<()> {
         protocol: VERSION,
         continuous: installed("appsrc"),
         continuous_remux: installed("appsrc"),
+        ts_muxer: handles(
+            "mpegtsmux",
+            &gst::Caps::builder("video/x-h264")
+                .field("stream-format", "byte-stream")
+                .field("alignment", "au")
+                .build(),
+        ),
         version: gst::version_string().to_string(),
         videotoolbox: hardware_encoders.contains(&protocol::VideoMode::VideoToolbox),
         hardware_encoders,

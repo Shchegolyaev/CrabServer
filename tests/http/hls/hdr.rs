@@ -141,6 +141,7 @@ async fn pq_and_hlg_seek_to_correctly_mapped_sdr_frames() -> Result<()> {
                         "HDRToSDR": true,
                         "GPUToneMapping": index == 2,
                         "TranscodeH265": false,
+                        "MpegTS": false,
                         "SegmentSeconds": 2,
                         "HardwareDecoding": index == 2,
                         "HardwareAcceleration": index == 2

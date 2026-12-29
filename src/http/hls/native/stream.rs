@@ -163,7 +163,15 @@ impl Decoder {
         read_part(input, BufWriter::with_capacity(2 * MAX_CHUNK, file)).await?;
         let plan = session.native.as_ref().context("missing GStreamer plan")?;
         let start = plan.presentation_start(session.start_ns(n));
-        tokio::task::spawn_blocking(move || Part::gstreamer(temp, n, start)).await?
+        let transport = plan.transport_stream;
+        tokio::task::spawn_blocking(move || {
+            if transport {
+                Part::transport_stream(temp, n)
+            } else {
+                Part::gstreamer(temp, n, start)
+            }
+        })
+        .await?
     }
 }
 

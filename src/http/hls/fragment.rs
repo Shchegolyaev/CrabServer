@@ -64,6 +64,32 @@ impl Part {
             size: size - offset as u64,
         })
     }
+
+    /// A segment written by mpegtsmux: whole packets from the first byte.
+    /// The stream carries its own timestamps, nothing is rebased.
+    pub(in crate::http::hls) fn transport_stream(
+        mut file: NamedTempFile,
+        number: u32,
+    ) -> anyhow::Result<Self> {
+        let size = file.as_file().metadata()?.len();
+        ensure!(
+            (188..=64 * 1024 * 1024).contains(&size) && size.is_multiple_of(188),
+            "unexpected segment size"
+        );
+        let mut head = vec![0; size.min(64 * 1024) as usize];
+        file.rewind()?;
+        file.read_exact(&mut head)?;
+        ensure!(
+            head.chunks_exact(188).all(|packet| packet[0] == 0x47),
+            "invalid MPEG-TS output"
+        );
+        Ok(Self {
+            number,
+            file,
+            init: Bytes::new(),
+            size,
+        })
+    }
 }
 
 /// Parse only boxes emitted by our muxers. Never scan the encoded
@@ -155,7 +181,11 @@ impl Session {
             part.init.len() as u64,
             part.size,
         );
-        cache.init.get_or_insert_with(|| part.init.clone());
+        // A transport stream piece carries its own headers. Storing its empty
+        // init here would close the x264 retry for the rest of the session.
+        if !part.init.is_empty() {
+            cache.init.get_or_insert_with(|| part.init.clone());
+        }
         cache.recent.push_front(part);
         cache.recent.truncate(2);
         Ok(result)
@@ -176,7 +206,7 @@ pub async fn init(
     headers: HeaderMap,
 ) -> Result<Response> {
     let session = service(&app)?.lookup(&id)?;
-    if query.segment >= session.count() {
+    if query.segment >= session.count() || session.transport_stream() {
         return Err(ApiError::missing());
     }
     if session.segments.lock().await.init.is_none() {
@@ -203,13 +233,22 @@ pub async fn segment(
     headers: HeaderMap,
 ) -> Result<Response> {
     let session = service(&app)?.lookup(&id)?;
+    let transport = name.ends_with(".ts");
     let number = name
-        .strip_suffix(".m4s")
+        .strip_suffix(if transport { ".ts" } else { ".m4s" })
         .and_then(|n| n.parse().ok())
         .ok_or_else(ApiError::missing)?;
+    if transport != session.transport_stream() {
+        return Err(ApiError::missing());
+    }
     let (mut file, offset, length) = session.part(&app, number).await?;
     let tag = format!("\"{}-{number}\"", session.generation);
-    let mut plan = match Plan::build(&headers, length, "video/iso.segment", &tag, 0) {
+    let mime = if transport {
+        "video/mp2t"
+    } else {
+        "video/iso.segment"
+    };
+    let mut plan = match Plan::build(&headers, length, mime, &tag, 0) {
         Ok(plan) => plan,
         Err(response) => return Ok(*response),
     };

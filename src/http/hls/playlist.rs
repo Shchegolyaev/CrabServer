@@ -135,21 +135,26 @@ pub async fn video(
     };
     let start = index.min(session.count().saturating_sub(1));
     let audio = session.audio;
-    // The first fragment also produces the MP4 initialization data. When
-    // resuming a VOD, do not download and transcode the beginning first.
-    let mut init = format!("/gst/{id}/init.mp4?audio={audio}");
-    if start > 0 {
-        let _ = write!(init, "&segment={start}");
-    }
+    let transport = session.transport_stream();
     let mut list = format!(
-        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:{seconds}\n\
-         #EXT-X-MEDIA-SEQUENCE:{start}\n#EXT-X-INDEPENDENT-SEGMENTS\n\
-         #EXT-X-MAP:URI=\"{init}\"\n"
+        "#EXTM3U\n#EXT-X-VERSION:{}\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:{seconds}\n\
+         #EXT-X-MEDIA-SEQUENCE:{start}\n#EXT-X-INDEPENDENT-SEGMENTS\n",
+        if transport { 6 } else { 7 }
     );
+    if !transport {
+        // The first fragment also produces the MP4 initialization data. When
+        // resuming a VOD, do not download and transcode the beginning first.
+        let mut init = format!("/gst/{id}/init.mp4?audio={audio}");
+        if start > 0 {
+            let _ = write!(init, "&segment={start}");
+        }
+        let _ = writeln!(list, "#EXT-X-MAP:URI=\"{init}\"");
+    }
+    let kind = if transport { "ts" } else { "m4s" };
     for n in start..session.count() {
         let _ = writeln!(
             list,
-            "#EXTINF:{:.6},\n/gst/{id}/seg/{n}.m4s?audio={audio}",
+            "#EXTINF:{:.6},\n/gst/{id}/seg/{n}.{kind}?audio={audio}",
             session.seconds(n)
         );
     }
