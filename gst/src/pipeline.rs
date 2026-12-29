@@ -137,6 +137,37 @@ impl Pipeline {
         Ok(())
     }
 
+    /// Drop buffers before a window. The segment given to a transport
+    /// stream muxer is open-ended, so it keeps every packet and preroll
+    /// after a seek is cut here.
+    pub fn begin_at(&self, element: &str, start_ns: u64) -> Result<()> {
+        let pad = self
+            .element(element)?
+            .static_pad("src")
+            .context("missing output pad")?;
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let Some(pts) = info.buffer().and_then(|b| b.pts()) else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let offset = pad
+                .sticky_event::<gst::event::Segment>(0)
+                .and_then(|event| {
+                    let segment = event.segment().downcast_ref::<ClockTime>()?;
+                    Some(
+                        i128::from(segment.start()?.nseconds())
+                            - i128::from(segment.time()?.nseconds()),
+                    )
+                })
+                .unwrap_or(0);
+            if i128::from(pts.nseconds()) + offset < i128::from(start_ns) {
+                info.take_buffer();
+                return gst::PadProbeReturn::Handled;
+            }
+            gst::PadProbeReturn::Ok
+        });
+        Ok(())
+    }
+
     /// Keep the muxer and encoders empty until the requested segment has been
     /// selected. Otherwise preroll can commit headers for the beginning of the
     /// film before a seek, or leave delayed frames in a hardware encoder.

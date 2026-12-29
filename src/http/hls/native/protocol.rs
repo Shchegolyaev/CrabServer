@@ -35,6 +35,9 @@ pub struct Capabilities {
     pub continuous: bool,
     #[serde(default)]
     pub continuous_remux: bool,
+    /// The worker can write MPEG-TS segments for H.264.
+    #[serde(default)]
+    pub ts_muxer: bool,
 }
 
 fn legacy_height() -> u32 {
@@ -120,6 +123,9 @@ pub struct Segment {
     pub width: u32,
     pub height: u32,
     pub audio: Option<Audio>,
+    /// MPEG-TS instead of fragmented MP4. Valid for H.264 output only.
+    #[serde(default)]
+    pub transport_stream: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]

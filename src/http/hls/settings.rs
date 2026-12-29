@@ -54,6 +54,9 @@ pub(super) struct Config {
     pub hardware_decoding: bool,
     #[serde(rename = "UseGPU")]
     pub use_gpu: bool,
+    /// MPEG-TS segments for H.264 video.
+    #[serde(rename = "MpegTS")]
+    pub mpeg_ts: bool,
 }
 
 impl Default for Config {
@@ -86,6 +89,9 @@ impl Default for Config {
             // Keep hardware decoding a separate, opt-in speed/memory tradeoff.
             hardware_decoding: false,
             use_gpu: true,
+            // Native HLS players of Samsung Tizen seek only in transport
+            // streams, so prefer them for H.264.
+            mpeg_ts: true,
         }
     }
 }
@@ -142,6 +148,7 @@ impl Config {
             settings["HardwareAcceleration"] = json!(false);
             settings["HardwareDecoding"] = json!(false);
             settings["UseGPU"] = json!(false);
+            settings["MpegTS"] = json!(false);
             for codec in ["AV1", "VP9", "VP8", "AVI"] {
                 settings[format!("Transcode{codec}")] = json!(true);
             }

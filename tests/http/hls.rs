@@ -98,6 +98,19 @@ async fn frequency(file: &Path, time: &str) -> Result<f64> {
     Ok(crossings as f64 * 8000.0 / samples.len() as f64)
 }
 
+/// H.264 leaves as MPEG-TS wherever the worker has the muxer, so a test
+/// about one container says which one it means.
+async fn choose_container(server: &Server, transport_stream: bool) -> Result<()> {
+    let updated = server
+        .query(
+            "/gst/settings",
+            json!({"config": {"MpegTS": transport_stream}}),
+        )
+        .await?;
+    assert_eq!(updated["status"], "ok");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hls_seek_two_audio_tracks_and_captions() -> Result<()> {
     verify_hls(None).await
@@ -159,6 +172,9 @@ async fn verify_hls(worker: Option<&str>) -> Result<()> {
             "ffmpeg"
         }
     );
+    if worker.is_some() {
+        choose_container(&server, false).await?;
+    }
     let updated = server
         .query(
             "/gst/settings",
@@ -352,7 +368,10 @@ async fn packet_hashes(path: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
-async fn verify_timing(path: &Path) -> Result<()> {
+/// Decode times of both tracks never run backwards, and video frames keep
+/// their spacing. MP4 gives strictly growing decode times; a transport stream
+/// built from presentation times alone may repeat them at the start of a piece.
+async fn verify_timing(path: &Path, strict: bool) -> Result<()> {
     let packets = Command::new("ffprobe")
         .args([
             "-v",
@@ -371,10 +390,17 @@ async fn verify_timing(path: &Path) -> Result<()> {
     let mut video = Vec::new();
     for packet in data["packets"].as_array().unwrap() {
         let track = packet["stream_index"].as_u64().unwrap() as usize;
-        let time = packet["dts_time"].as_str().unwrap().parse::<f64>()?;
+        let time = match packet["dts_time"].as_str() {
+            Some(time) if time != "N/A" => time.parse::<f64>()?,
+            _ => packet["pts_time"].as_str().unwrap().parse::<f64>()?,
+        };
         if let Some(previous) = last[track] {
             assert!(
-                time > previous,
+                if strict {
+                    time > previous
+                } else {
+                    time >= previous
+                },
                 "track {track} decode times {previous} and {time}"
             );
         }
@@ -394,7 +420,7 @@ async fn verify_timing(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn verify_remux(worker: &str, name: &str, hevc: bool) -> Result<()> {
+async fn verify_remux(worker: &str, name: &str, hevc: bool, transport_stream: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join(name);
     let codec = if hevc {
@@ -431,6 +457,14 @@ async fn verify_remux(worker: &str, name: &str, hevc: bool) -> Result<()> {
         ],
     )
     .await?;
+    let echo: Value = serde_json::from_slice(&server.get_bytes("/gst/echo").await?)?;
+    if transport_stream && echo["capabilities"]["ts_muxer"] != true {
+        // An older worker, or GStreamer without mpegtsmux.
+        server.stop().await?;
+        seed.session.stop().await;
+        return Ok(());
+    }
+    choose_container(&server, transport_stream).await?;
     let added = server.upload(seed.torrent.clone()).await?;
     let hash = added["hash"].as_str().unwrap();
     let url = format!("/gst/{hash}/master.m3u8?sid=test&index=1");
@@ -457,14 +491,50 @@ async fn verify_remux(worker: &str, name: &str, hevc: bool) -> Result<()> {
     let seek = server.get_text(&format!("{url}&seconds=8")).await?;
     assert!(seek.contains("#EXT-X-MEDIA-SEQUENCE:1\n"));
     let init = format!("/gst/{hash}.test/init.mp4?audio=0");
-    let mut bytes = server.get_bytes(&init).await?.to_vec();
+    let mut bytes = Vec::new();
+    if transport_stream {
+        // No initialization segment: every piece stands on its own.
+        assert!(video.starts_with("#EXTM3U\n#EXT-X-VERSION:6\n"), "{video}");
+        assert!(!video.contains("#EXT-X-MAP"), "{video}");
+        assert!(!seek.contains("#EXT-X-MAP"), "{seek}");
+        let missing = server.client.get(server.url(&init)).send().await?;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    } else {
+        bytes.extend_from_slice(&server.get_bytes(&init).await?);
+    }
     let last = server.get_bytes(parts[2]).await?;
     bytes.extend_from_slice(&server.get_bytes(parts[0]).await?);
     bytes.extend_from_slice(&server.get_bytes(parts[1]).await?);
     bytes.extend_from_slice(&last);
-    let output = dir.path().join("joined.mp4");
-    tokio::fs::write(&output, bytes).await?;
     let expected = frame_hashes(&input).await?;
+    if transport_stream {
+        // Whole packets from the first byte, each piece a stretch of the film.
+        assert_eq!(bytes.len() % 188, 0);
+        let single = dir.path().join("single.ts");
+        for part in &parts {
+            assert!(part.ends_with(".ts?audio=0"), "{part}");
+            let piece = server.client.get(server.url(part)).send().await?;
+            assert_eq!(piece.headers()["content-type"], "video/mp2t");
+            let piece = piece.bytes().await?;
+            assert_eq!(piece.len() % 188, 0);
+            assert_eq!(piece[0], 0x47);
+            tokio::fs::write(&single, &piece).await?;
+            let frames = frame_hashes(&single).await?;
+            assert!(!frames.is_empty());
+            assert!(
+                expected
+                    .windows(frames.len())
+                    .any(|window| window == frames),
+                "{part} does not decode into frames of the film"
+            );
+        }
+    }
+    let output = dir.path().join(if transport_stream {
+        "joined.ts"
+    } else {
+        "joined.mp4"
+    });
+    tokio::fs::write(&output, &bytes).await?;
     let actual = frame_hashes(&output).await?;
     let diff = actual.iter().zip(&expected).position(|(a, b)| a != b);
     assert_eq!(
@@ -483,7 +553,7 @@ async fn verify_remux(worker: &str, name: &str, hevc: bool) -> Result<()> {
             assert_eq!(a, b, "changed HEVC packet {index}");
         }
     }
-    verify_timing(&output).await?;
+    verify_timing(&output, !transport_stream).await?;
     for time in ["0.25", "5.5", "11.5"] {
         let hz = frequency(&output, time).await?;
         assert!((hz - 880.0).abs() < 5.0, "expected 880 Hz, got {hz} Hz");
@@ -506,6 +576,30 @@ async fn verify_remux(worker: &str, name: &str, hevc: bool) -> Result<()> {
         reopened.headers()["x-crabserver-video"].to_str()?,
         "x264" | "videotoolbox" | "nvenc" | "qsv" | "amf" | "vaapi" | "media-foundation" | "d3d12"
     ));
+    if transport_stream {
+        // The encoder writes transport streams too.
+        let video = server.get_text(url).await?;
+        let first = video.lines().find(|line| line.starts_with("/gst")).unwrap();
+        let piece = server.get_bytes(first).await?;
+        assert_eq!(piece.len() % 188, 0);
+        let path = dir.path().join("encoded.ts");
+        tokio::fs::write(&path, &piece).await?;
+        let streams = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&path)
+            .output()
+            .await?;
+        assert!(streams.status.success());
+        let names = String::from_utf8_lossy(&streams.stdout);
+        assert!(names.contains("h264") && names.contains("aac"), "{names}");
+    }
     server.stop().await?;
     seed.session.stop().await;
     Ok(())
@@ -514,7 +608,7 @@ async fn verify_remux(worker: &str, name: &str, hevc: bool) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_hls_matroska_preserves_b_frames() -> Result<()> {
     if let Ok(worker) = std::env::var("CRAB_TEST_GST_WORKER") {
-        verify_remux(&worker, "video.mkv", false).await?;
+        verify_remux(&worker, "video.mkv", false, false).await?;
     }
     Ok(())
 }
@@ -522,7 +616,7 @@ async fn native_hls_matroska_preserves_b_frames() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_hls_mp4_preserves_b_frames() -> Result<()> {
     if let Ok(worker) = std::env::var("CRAB_TEST_GST_WORKER") {
-        verify_remux(&worker, "video.mp4", false).await?;
+        verify_remux(&worker, "video.mp4", false, false).await?;
     }
     Ok(())
 }
@@ -535,8 +629,16 @@ async fn native_hls_hevc_passthrough() -> Result<()> {
             .output()
             .await?;
         if String::from_utf8_lossy(&encoders.stdout).contains(" libx265 ") {
-            verify_remux(&worker, "video.mkv", true).await?;
+            verify_remux(&worker, "video.mkv", true, false).await?;
         }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_hls_transport_stream_preserves_b_frames() -> Result<()> {
+    if let Ok(worker) = std::env::var("CRAB_TEST_GST_WORKER") {
+        verify_remux(&worker, "video.mkv", false, true).await?;
     }
     Ok(())
 }

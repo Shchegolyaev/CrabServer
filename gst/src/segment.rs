@@ -1,6 +1,9 @@
 use std::{
     io,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, ensure};
@@ -104,22 +107,188 @@ pub fn transcode(job: &Segment) -> Result<Transcoder> {
     } else {
         format!("videoscale n-threads={scale_threads} ! videoconvert n-threads=2")
     };
+    // MPEG-TS carries H.264 as byte-stream access units.
+    let stream = if job.transport_stream {
+        "byte-stream"
+    } else {
+        "avc"
+    };
     Ok(Transcoder {
         input: format!(
             "{decode} ! identity name=decoded ! {filter} ! \
              video/x-raw,format={format},width={width},height={height}"
         ),
         output: format!(
-            "{encoder} ! h264parse name=encoded ! video/x-h264,stream-format=avc,alignment=au"
+            "{encoder} ! h264parse name=encoded ! video/x-h264,stream-format={stream},alignment=au"
         ),
     })
 }
 
+/// Output container of a segment: fragmented MP4, or MPEG-TS for players
+/// whose HLS implementation cannot seek in MP4 fragments.
+pub struct Muxer {
+    pub transport_stream: bool,
+}
+
+impl Muxer {
+    pub fn new(job: &Segment) -> Result<Self> {
+        // The server decides, the worker checks: mpegtsmux takes H.264 only.
+        ensure!(
+            !job.transport_stream
+                || !job.video_mode.is_copy()
+                || job.video_mode == VideoMode::CopyH264,
+            "transport stream needs H.264"
+        );
+        Ok(Self {
+            transport_stream: job.transport_stream,
+        })
+    }
+
+    // MPEG-TS request pads are named after the PID of the elementary stream.
+    pub fn video_pad(&self) -> &'static str {
+        if self.transport_stream {
+            "sink_256"
+        } else {
+            "video_0"
+        }
+    }
+
+    pub fn audio_pad(&self) -> &'static str {
+        if self.transport_stream {
+            "sink_257"
+        } else {
+            "audio_0"
+        }
+    }
+
+    pub fn spec(&self) -> &'static str {
+        if self.transport_stream {
+            "mpegtsmux name=mux ! appsink name=out sync=false max-buffers=12"
+        } else {
+            "mp4mux name=mux fragment-duration=30000 streamable=true ! \
+             appsink name=out sync=false max-buffers=12"
+        }
+    }
+
+    /// Sink pads of the muxer to prepare, video first.
+    pub fn pads(&self, audio: bool) -> Vec<&'static str> {
+        let mut pads = vec![self.video_pad()];
+        if audio {
+            pads.push(self.audio_pad());
+        }
+        pads
+    }
+}
+
+/// h264timestamper and x264enc move a video stream so that it starts at this
+/// time, a trick against negative decode timestamps.
+const STAMPER_ORIGIN: u64 = 60 * 60 * 1000 * 1_000_000_000;
+
+/// Note the true position of the first buffer that leaves `element`. Add it
+/// after every probe that drops buffers, so only a kept one is noted.
+pub fn first_pts(pipeline: &Pipeline, element: &str, first: Arc<AtomicU64>) -> Result<()> {
+    let pad = pipeline
+        .element(element)?
+        .static_pad("src")
+        .context("missing source pad")?;
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(pts) = info.buffer().and_then(|b| b.pts()) {
+            let _ = first.compare_exchange(
+                u64::MAX,
+                pts.nseconds(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(())
+}
+
+/// Move an encoded or stamped buffer back onto the timeline of the film.
+pub fn unstamp(buffer: &mut gst::BufferRef, first: u64) {
+    if first == u64::MAX {
+        return;
+    }
+    let origin = ClockTime::from_nseconds(STAMPER_ORIGIN);
+    // Decide by the presentation time when there is one: the decode time of
+    // the first picture may lie below the origin.
+    if !buffer
+        .pts()
+        .or_else(|| buffer.dts())
+        .is_some_and(|time| time >= origin)
+    {
+        return;
+    }
+    let shift = origin - ClockTime::from_nseconds(first);
+    // A parser may leave a buffer with a decode time only.
+    if let Some(dts) = buffer.dts() {
+        buffer.set_dts(dts.saturating_sub(shift));
+    }
+    if let Some(pts) = buffer.pts() {
+        buffer.set_pts(pts.saturating_sub(shift));
+    }
+}
+
+/// mpegtsmux writes the running time of each packet into the stream and takes
+/// it from the segment of its sink pad, separately per track. Count from zero
+/// on every pad: the pieces then carry the timestamps of the film, aligned and
+/// continuous, wherever a worker run began. Copied video is moved back after
+/// h264timestamper. The muxer drops only packets outside its segment, and
+/// this one is open-ended, so callers cut preroll themselves.
+pub fn absolute_time(
+    pipeline: &Pipeline,
+    pads: &[&str],
+    first_video: Option<&Arc<AtomicU64>>,
+) -> Result<()> {
+    for (track, name) in pads.iter().enumerate() {
+        let first = (track == 0).then(|| first_video.cloned()).flatten();
+        let pad = pipeline
+            .0
+            .by_name("mux")
+            .context("missing muxer")?
+            .static_pad(name)
+            .with_context(|| format!("missing muxer pad {name}"))?;
+        pad.add_probe(
+            gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::BUFFER,
+            move |_, info| {
+                if let Some(event) = info.event_mut()
+                    && let gst::EventView::Segment(segment) = event.view()
+                    && let Some(timing) = segment.segment().downcast_ref::<ClockTime>()
+                {
+                    let mut absolute = timing.clone();
+                    absolute.set_start(ClockTime::ZERO);
+                    absolute.set_stop(ClockTime::NONE);
+                    absolute.set_time(ClockTime::ZERO);
+                    *event = gst::event::Segment::builder(&absolute)
+                        .seqnum(event.seqnum())
+                        .build();
+                } else if let (Some(first), Some(buffer)) = (&first, info.buffer_mut()) {
+                    unstamp(buffer.make_mut(), first.load(Ordering::Relaxed));
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+    }
+    Ok(())
+}
+
 pub fn video(job: &Segment, container: Container) -> Result<String> {
     Ok(match job.video_mode {
-        VideoMode::CopyH264 => "h264parse name=access config-interval=0 ! h264timestamper ! \
-             video/x-h264,stream-format=avc,alignment=au"
-            .into(),
+        // Repeat SPS and PPS at every random access point of a transport
+        // stream, so each segment decodes on its own.
+        VideoMode::CopyH264 => {
+            let (interval, format) = if job.transport_stream {
+                (-1, "byte-stream")
+            } else {
+                (0, "avc")
+            };
+            format!(
+                "h264parse name=access config-interval={interval} ! h264timestamper ! \
+                 video/x-h264,stream-format={format},alignment=au"
+            )
+            .into()
+        }
         // matroskademux already supplies length-prefixed HEVC access units
         // and hvcC. Parsing them again after a seek can reinsert parameter
         // sets inside an SEI message, corrupting the first picture.
@@ -146,7 +315,7 @@ pub fn video(job: &Segment, container: Container) -> Result<String> {
     })
 }
 
-pub fn audio(track: &Audio) -> Result<String> {
+pub fn audio(track: &Audio, transport_stream: bool) -> Result<String> {
     let channels = track.channels;
     let rate = track.rate;
     let bitrate = track.bitrate;
@@ -159,7 +328,17 @@ pub fn audio(track: &Audio) -> Result<String> {
         (32_000..=768_000).contains(&bitrate),
         "invalid audio bitrate"
     );
+    // MPEG-TS carries AAC in ADTS frames.
+    let stream = if transport_stream { "adts" } else { "raw" };
     if track.copy {
+        if transport_stream {
+            // Matroska leaves the sample rate out of the AAC caps, and the
+            // parser takes the ADTS header from the caps.
+            return Ok(format!(
+                "capssetter caps=\"audio/mpeg,rate={rate},channels={channels}\" replace=false ! \
+                 aacparse ! audio/mpeg,mpegversion=4,stream-format=adts"
+            ));
+        }
         return Ok("aacparse ! audio/mpeg,mpegversion=4,stream-format=raw".into());
     }
     let (format, encoder) = if installed("avenc_aac") {
@@ -180,7 +359,7 @@ pub fn audio(track: &Audio) -> Result<String> {
     Ok(format!(
         "decodebin ! audioconvert dithering=none noise-shaping=none ! audioresample ! \
          audio/x-raw,layout=interleaved,format={format},rate={rate},channels={channels}{mask} ! \
-         {encoder} bitrate={bitrate} ! aacparse ! audio/mpeg,mpegversion=4,stream-format=raw"
+         {encoder} bitrate={bitrate} ! aacparse ! audio/mpeg,mpegversion=4,stream-format={stream}"
     ))
 }
 
@@ -280,12 +459,14 @@ pub fn write(source: &Source, job: &Segment) -> Result<()> {
         job.stop_ns.saturating_sub(job.start_ns) <= 30_000_000_000,
         "segment too long"
     );
+    let mux = Muxer::new(job)?;
     let mut gates = vec!["video_gate"];
     let mut branches = format!(
         "multiqueue name=mq max-size-bytes=8388608 max-size-time=0 max-size-buffers=5 \
-         d.video_{} ! mq.sink_0 mq.src_0 ! identity name=video_gate ! {} ! mux.video_0 ",
+         d.video_{} ! mq.sink_0 mq.src_0 ! identity name=video_gate ! {} ! mux.{} ",
         job.video_index,
-        video(job, source.container)?
+        video(job, source.container)?,
+        mux.video_pad()
     );
     if let Some(track) = job.audio.as_ref() {
         ensure!(track.index < 128, "invalid audio track");
@@ -297,36 +478,52 @@ pub fn write(source: &Source, job: &Segment) -> Result<()> {
         };
         branches.push_str(&format!(
             "d.audio_{} ! mq.sink_1 mq.src_1 ! identity name=audio_gate ! {} ! \
-             identity name=audio_out ! {buffer} mux.audio_0 ",
+             identity name=audio_out ! {buffer} mux.{} ",
             track.index,
-            audio(track)?
+            audio(track, job.transport_stream)?,
+            mux.audio_pad()
         ));
     }
-    branches.push_str(
-        "mp4mux name=mux fragment-duration=30000 streamable=true ! \
-         appsink name=out sync=false max-buffers=12",
-    );
+    branches.push_str(mux.spec());
     let pipeline = source.pipeline(&branches)?;
     prepare_decoder(&pipeline)?;
     let tone_failed = job
         .tone_map
         .map(|transfer| crate::tone::install(&pipeline, transfer, job.gpu_tone_mapping))
         .transpose()?;
+    let first = Arc::new(AtomicU64::new(u64::MAX));
+    let preroll = job.transport_stream && job.start_ns > 0;
     if job.video_mode.is_copy() {
         pipeline.end_at("video_gate", job.stop_ns, None)?;
         if job.start_ns > 0 {
             random_access(&pipeline, job.start_ns)?;
         }
+        if job.transport_stream {
+            first_pts(&pipeline, "access", first.clone())?;
+        }
     } else {
         // A non-keyframe boundary may need a later reference picture.
         // Stop on decoded frames in presentation order.
         pipeline.end_at("decoded", job.stop_ns, None)?;
+        // The transport stream muxer takes every packet it is given.
+        if preroll {
+            pipeline.begin_at("decoded", job.start_ns)?;
+        }
+        if job.transport_stream {
+            first_pts(&pipeline, "decoded", first.clone())?;
+        }
     }
     if job.audio.is_some() {
         pipeline.end_at("audio_out", job.stop_ns, None)?;
         pipeline.end_at("audio_gate", job.stop_ns, None)?;
+        if preroll {
+            pipeline.begin_at("audio_out", job.start_ns)?;
+        }
     }
     prepare_encoder(&pipeline, job.video_mode)?;
+    if job.transport_stream {
+        absolute_time(&pipeline, &mux.pads(job.audio.is_some()), Some(&first))?;
+    }
     pipeline.start_window(&gates, job.start_ns, job.stop_ns)?;
     let writer = io::BufWriter::new(io::stdout().lock());
     let length = pipeline.copy_output(writer, MAX_SEGMENT)?;
@@ -336,4 +533,92 @@ pub fn write(source: &Source, job: &Segment) -> Result<()> {
     );
     ensure!(length > 32, "empty segment");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segment(transport_stream: bool) -> Segment {
+        Segment {
+            start_ns: 0,
+            stop_ns: 6_000_000_000,
+            video_index: 0,
+            source_pixels: 0,
+            video_codec: "h264".into(),
+            video_mode: VideoMode::CopyH264,
+            hardware_decoding: false,
+            gpu_tone_mapping: false,
+            tone_map: None,
+            video_bitrate: 6000,
+            ultrafast: true,
+            width: 1920,
+            height: 1080,
+            audio: None,
+            transport_stream,
+        }
+    }
+
+    #[test]
+    fn transport_stream_selects_muxer_pads_and_annex_b() -> Result<()> {
+        let stream = Muxer::new(&segment(true))?;
+        assert_eq!(stream.video_pad(), "sink_256");
+        assert_eq!(stream.audio_pad(), "sink_257");
+        assert!(stream.spec().starts_with("mpegtsmux"));
+        let copied = video(&segment(true), Container::Matroska)?;
+        assert!(copied.contains("config-interval=-1"));
+        assert!(copied.ends_with("stream-format=byte-stream,alignment=au"));
+
+        let mp4 = Muxer::new(&segment(false))?;
+        assert_eq!(mp4.video_pad(), "video_0");
+        assert_eq!(mp4.audio_pad(), "audio_0");
+        assert!(mp4.spec().starts_with("mp4mux"));
+        let copied = video(&segment(false), Container::Matroska)?;
+        assert!(copied.contains("config-interval=0"));
+        assert!(copied.ends_with("stream-format=avc,alignment=au"));
+        Ok(())
+    }
+
+    #[test]
+    fn audio_follows_the_segment_container() -> Result<()> {
+        let track = Audio {
+            index: 1,
+            copy: true,
+            channels: 2,
+            rate: 48000,
+            bitrate: 192_000,
+        };
+        let copied = audio(&track, true)?;
+        assert!(copied.starts_with("capssetter caps=\"audio/mpeg,rate=48000,channels=2\""));
+        assert!(copied.ends_with("stream-format=adts"));
+        assert!(!audio(&track, false)?.contains("capssetter"));
+        Ok(())
+    }
+
+    #[test]
+    fn muxer_lists_its_sink_pads() -> Result<()> {
+        let stream = Muxer::new(&segment(true))?;
+        assert_eq!(stream.pads(false), ["sink_256"]);
+        assert_eq!(stream.pads(true), ["sink_256", "sink_257"]);
+        let mp4 = Muxer::new(&segment(false))?;
+        assert_eq!(mp4.pads(true), ["video_0", "audio_0"]);
+        Ok(())
+    }
+
+    #[test]
+    fn transport_stream_refuses_other_codecs() -> Result<()> {
+        for mode in [VideoMode::X264, VideoMode::Vaapi] {
+            let mut job = segment(true);
+            job.video_mode = mode;
+            assert!(Muxer::new(&job).is_ok());
+        }
+        for mode in [VideoMode::CopyH265, VideoMode::CopyAv1, VideoMode::CopyVp9] {
+            let mut job = segment(true);
+            job.video_mode = mode;
+            assert!(Muxer::new(&job).is_err());
+            job.transport_stream = false;
+            assert!(Muxer::new(&job).is_ok());
+        }
+        Ok(())
+    }
 }

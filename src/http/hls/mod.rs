@@ -109,6 +109,13 @@ impl Session {
         (!plan.boundaries.is_empty()).then_some(&plan.boundaries)
     }
 
+    /// Segments are MPEG-TS instead of fragmented MP4.
+    fn transport_stream(&self) -> bool {
+        self.native
+            .as_ref()
+            .is_some_and(|plan| plan.transport_stream)
+    }
+
     fn start_ns(&self, n: u32) -> u64 {
         if n >= self.count() {
             return self.info.duration_ns;

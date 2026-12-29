@@ -204,6 +204,7 @@ impl Worker {
                 boundaries,
                 fallback: OnceLock::new(),
                 gpu_tone_mapping: false,
+                transport_stream: transport_stream(config, caps, Some(mode)),
             });
         }
         let mode = encoder(caps, config).context("no compatible H.264 encoder")?;
@@ -216,6 +217,7 @@ impl Worker {
                 && config.gpu_tone_mapping
                 && tone_map.is_some()
                 && caps.gpu_tone_mapping.is_some(),
+            transport_stream: transport_stream(config, caps, None),
         })
     }
 
@@ -224,6 +226,7 @@ impl Worker {
         let output = NamedTempFile::new()?;
         let job = plan.job(session, n);
         let start = plan.presentation_start(job.start_ns);
+        let transport = plan.transport_stream;
         self.execute(
             Request {
                 protocol: VERSION,
@@ -234,7 +237,14 @@ impl Worker {
             Some(&output),
         )
         .await?;
-        tokio::task::spawn_blocking(move || Part::gstreamer(output, n, start)).await?
+        tokio::task::spawn_blocking(move || {
+            if transport {
+                Part::transport_stream(output, n)
+            } else {
+                Part::gstreamer(output, n, start)
+            }
+        })
+        .await?
     }
 
     pub async fn captions(
@@ -289,12 +299,19 @@ fn encoder(caps: &Capabilities, config: &Config) -> Option<VideoMode> {
     caps.x264.then_some(VideoMode::X264)
 }
 
+// H.264, copied or encoded, can be delivered as MPEG-TS. The native HLS
+// players of Samsung Tizen seek only in transport streams.
+fn transport_stream(config: &Config, caps: &Capabilities, copied: Option<VideoMode>) -> bool {
+    config.mpeg_ts && caps.ts_muxer && copied.is_none_or(|mode| mode == VideoMode::CopyH264)
+}
+
 pub(super) struct Plan {
     mode: VideoMode,
     fallback: OnceLock<VideoMode>,
     gpu_tone_mapping: bool,
     tone_map: Option<Transfer>,
     pub boundaries: Vec<u64>,
+    pub transport_stream: bool,
 }
 
 impl Plan {
@@ -391,6 +408,7 @@ impl Plan {
             width: scaled(video.width),
             height: scaled(video.height),
             audio,
+            transport_stream: self.transport_stream,
         }
     }
 }
@@ -433,13 +451,14 @@ mod tests {
     }
 
     #[test]
-    fn fallback_is_sticky_and_never_converts_a_copy_stream() {
+    fn fallback_is_sticky_and_never_converts_a_copy_stream() -> Result<()> {
         let mut plan = Plan {
             mode: VideoMode::CopyH265,
             fallback: OnceLock::new(),
             gpu_tone_mapping: false,
             tone_map: None,
             boundaries: Vec::new(),
+            transport_stream: false,
         };
         assert!(!plan.use_software());
         assert_eq!(plan.description(), "copy-h265");
@@ -447,5 +466,25 @@ mod tests {
         assert!(plan.use_software());
         assert_eq!(plan.description(), "x264");
         assert!(!plan.use_software());
+        Ok(())
+    }
+
+    #[test]
+    fn transport_stream_needs_the_muxer_and_h264() -> Result<()> {
+        let mut caps: Capabilities = serde_json::from_value(json!({
+            "protocol": 2, "version": "fixture",
+            "x264": true, "videotoolbox": false, "videotoolbox_decode": false,
+            "h264_remux": true, "h265_remux": true
+        }))?;
+        let mut config = Config::default();
+        assert!(config.mpeg_ts);
+        assert!(!transport_stream(&config, &caps, None));
+        caps.ts_muxer = true;
+        assert!(transport_stream(&config, &caps, None));
+        assert!(transport_stream(&config, &caps, Some(VideoMode::CopyH264)));
+        assert!(!transport_stream(&config, &caps, Some(VideoMode::CopyH265)));
+        config.mpeg_ts = false;
+        assert!(!transport_stream(&config, &caps, None));
+        Ok(())
     }
 }
