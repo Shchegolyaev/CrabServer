@@ -493,7 +493,6 @@ async fn verify_remux(worker: &str, name: &str, hevc: bool, transport_stream: bo
     let init = format!("/gst/{hash}.test/init.mp4?audio=0");
     let mut bytes = Vec::new();
     if transport_stream {
-        // No initialization segment: every piece stands on its own.
         assert!(video.starts_with("#EXTM3U\n#EXT-X-VERSION:6\n"), "{video}");
         assert!(!video.contains("#EXT-X-MAP"), "{video}");
         assert!(!seek.contains("#EXT-X-MAP"), "{seek}");
@@ -508,7 +507,6 @@ async fn verify_remux(worker: &str, name: &str, hevc: bool, transport_stream: bo
     bytes.extend_from_slice(&last);
     let expected = frame_hashes(&input).await?;
     if transport_stream {
-        // Whole packets from the first byte, each piece a stretch of the film.
         assert_eq!(bytes.len() % 188, 0);
         let single = dir.path().join("single.ts");
         for part in &parts {

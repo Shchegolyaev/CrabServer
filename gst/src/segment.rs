@@ -107,7 +107,6 @@ pub fn transcode(job: &Segment) -> Result<Transcoder> {
     } else {
         format!("videoscale n-threads={scale_threads} ! videoconvert n-threads=2")
     };
-    // MPEG-TS carries H.264 as byte-stream access units.
     let stream = if job.transport_stream {
         "byte-stream"
     } else {
@@ -124,15 +123,12 @@ pub fn transcode(job: &Segment) -> Result<Transcoder> {
     })
 }
 
-/// Output container of a segment: fragmented MP4, or MPEG-TS for players
-/// whose HLS implementation cannot seek in MP4 fragments.
 pub struct Muxer {
     pub transport_stream: bool,
 }
 
 impl Muxer {
     pub fn new(job: &Segment) -> Result<Self> {
-        // The server decides, the worker checks: mpegtsmux takes H.264 only.
         ensure!(
             !job.transport_stream
                 || !job.video_mode.is_copy()
@@ -170,7 +166,6 @@ impl Muxer {
         }
     }
 
-    /// Sink pads of the muxer to prepare, video first.
     pub fn pads(&self, audio: bool) -> Vec<&'static str> {
         let mut pads = vec![self.video_pad()];
         if audio {
@@ -221,7 +216,6 @@ pub fn unstamp(buffer: &mut gst::BufferRef, first: u64) {
         return;
     }
     let shift = origin - ClockTime::from_nseconds(first);
-    // A parser may leave a buffer with a decode time only.
     if let Some(dts) = buffer.dts() {
         buffer.set_dts(dts.saturating_sub(shift));
     }
@@ -230,12 +224,11 @@ pub fn unstamp(buffer: &mut gst::BufferRef, first: u64) {
     }
 }
 
-/// mpegtsmux writes the running time of each packet into the stream and takes
-/// it from the segment of its sink pad, separately per track. Count from zero
-/// on every pad: the pieces then carry the timestamps of the film, aligned and
-/// continuous, wherever a worker run began. Copied video is moved back after
-/// h264timestamper. The muxer drops only packets outside its segment, and
-/// this one is open-ended, so callers cut preroll themselves.
+/// mpegtsmux takes the running time of each packet from the segment of its
+/// sink pad, per track. Count from zero on every pad, so the pieces carry the
+/// timestamps of the film wherever a worker run began; copied video is moved
+/// back after h264timestamper. The segment is open-ended, so the muxer keeps
+/// preroll and callers cut it themselves.
 pub fn absolute_time(
     pipeline: &Pipeline,
     pads: &[&str],
@@ -328,7 +321,6 @@ pub fn audio(track: &Audio, transport_stream: bool) -> Result<String> {
         (32_000..=768_000).contains(&bitrate),
         "invalid audio bitrate"
     );
-    // MPEG-TS carries AAC in ADTS frames.
     let stream = if transport_stream { "adts" } else { "raw" };
     if track.copy {
         if transport_stream {
@@ -505,7 +497,6 @@ pub fn write(source: &Source, job: &Segment) -> Result<()> {
         // A non-keyframe boundary may need a later reference picture.
         // Stop on decoded frames in presentation order.
         pipeline.end_at("decoded", job.stop_ns, None)?;
-        // The transport stream muxer takes every packet it is given.
         if preroll {
             pipeline.begin_at("decoded", job.start_ns)?;
         }

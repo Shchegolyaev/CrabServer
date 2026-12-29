@@ -299,8 +299,7 @@ fn encoder(caps: &Capabilities, config: &Config) -> Option<VideoMode> {
     caps.x264.then_some(VideoMode::X264)
 }
 
-// H.264, copied or encoded, can be delivered as MPEG-TS. The native HLS
-// players of Samsung Tizen seek only in transport streams.
+// H.264 only, copied or encoded: that is all mpegtsmux takes.
 fn transport_stream(config: &Config, caps: &Capabilities, copied: Option<VideoMode>) -> bool {
     config.mpeg_ts && caps.ts_muxer && copied.is_none_or(|mode| mode == VideoMode::CopyH264)
 }

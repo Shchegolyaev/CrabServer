@@ -54,7 +54,6 @@ pub(super) struct Config {
     pub hardware_decoding: bool,
     #[serde(rename = "UseGPU")]
     pub use_gpu: bool,
-    /// MPEG-TS segments for H.264 video.
     #[serde(rename = "MpegTS")]
     pub mpeg_ts: bool,
 }
