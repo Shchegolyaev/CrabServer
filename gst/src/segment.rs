@@ -1,9 +1,6 @@
 use std::{
     io,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -12,7 +9,7 @@ use gst::{ClockTime, prelude::*};
 use crate::{
     installed,
     pipeline::{Pipeline, Source},
-    protocol::{Audio, Container, MAX_SEGMENT, Segment, VideoMode},
+    protocol::{Audio, Container, MAX_SEGMENT, Segment, TS_LEAD_SECONDS, VideoMode},
 };
 
 pub struct Transcoder {
@@ -180,95 +177,31 @@ impl Muxer {
     }
 }
 
-/// h264timestamper and x264enc move a video stream so that it starts at this
-/// time, a trick against negative decode timestamps.
-const STAMPER_ORIGIN: u64 = 60 * 60 * 1000 * 1_000_000_000;
-
-/// Note the true position of the first buffer that leaves `element`. Add it
-/// after every probe that drops buffers, so only a kept one is noted.
-pub fn first_pts(pipeline: &Pipeline, element: &str, first: Arc<AtomicU64>) -> Result<()> {
-    let pad = pipeline
-        .element(element)?
-        .static_pad("src")
-        .context("missing source pad")?;
-    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-        if let Some(pts) = info.buffer().and_then(|b| b.pts()) {
-            let _ = first.compare_exchange(
-                u64::MAX,
-                pts.nseconds(),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-        }
-        gst::PadProbeReturn::Ok
-    });
-    Ok(())
-}
-
-/// Move an encoded or stamped buffer back onto the timeline of the film.
-pub fn unstamp(buffer: &mut gst::BufferRef, first: u64) {
-    if first == u64::MAX {
-        return;
-    }
-    let origin = ClockTime::from_nseconds(STAMPER_ORIGIN);
-    // Decide by the presentation time when there is one: the decode time of
-    // the first picture may lie below the origin.
-    if !buffer
-        .pts()
-        .or_else(|| buffer.dts())
-        .is_some_and(|time| time >= origin)
-    {
-        return;
-    }
-    let shift = origin - ClockTime::from_nseconds(first);
-    // A parser may leave a buffer with a decode time only.
-    if let Some(dts) = buffer.dts() {
-        buffer.set_dts(dts.saturating_sub(shift));
-    }
-    if let Some(pts) = buffer.pts() {
-        buffer.set_pts(pts.saturating_sub(shift));
-    }
-}
-
-/// mpegtsmux writes the running time of each packet into the stream and takes
-/// it from the segment of its sink pad, separately per track. Count from zero
-/// on every pad: the pieces then carry the timestamps of the film, aligned and
-/// continuous, wherever a worker run began. Copied video is moved back after
-/// h264timestamper. The muxer drops only packets outside its segment, and
-/// this one is open-ended, so callers cut preroll themselves.
-pub fn absolute_time(
-    pipeline: &Pipeline,
-    pads: &[&str],
-    first_video: Option<&Arc<AtomicU64>>,
-) -> Result<()> {
-    for (track, name) in pads.iter().enumerate() {
-        let first = (track == 0).then(|| first_video.cloned()).flatten();
-        let pad = pipeline
-            .0
-            .by_name("mux")
-            .context("missing muxer")?
+/// The muxer takes running time from each pad. Preserve the demuxer's edit
+/// list and the encoder's PTS shift by mapping the start of every segment to
+/// its movie time. A little headroom keeps the first B-frame DTS positive.
+pub fn absolute_time(pipeline: &Pipeline, pads: &[&str]) -> Result<()> {
+    let mux = pipeline.element("mux")?;
+    for name in pads {
+        let pad = mux
             .static_pad(name)
             .with_context(|| format!("missing muxer pad {name}"))?;
-        pad.add_probe(
-            gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::BUFFER,
-            move |_, info| {
-                if let Some(event) = info.event_mut()
-                    && let gst::EventView::Segment(segment) = event.view()
-                    && let Some(timing) = segment.segment().downcast_ref::<ClockTime>()
-                {
-                    let mut absolute = timing.clone();
-                    absolute.set_start(ClockTime::ZERO);
-                    absolute.set_stop(ClockTime::NONE);
-                    absolute.set_time(ClockTime::ZERO);
-                    *event = gst::event::Segment::builder(&absolute)
-                        .seqnum(event.seqnum())
-                        .build();
-                } else if let (Some(first), Some(buffer)) = (&first, info.buffer_mut()) {
-                    unstamp(buffer.make_mut(), first.load(Ordering::Relaxed));
-                }
-                gst::PadProbeReturn::Ok
-            },
-        );
+        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+            if let Some(event) = info.event_mut()
+                && let gst::EventView::Segment(segment) = event.view()
+                && let Some(timing) = segment.segment().downcast_ref::<ClockTime>()
+                && let Some(time) = timing.time()
+            {
+                let mut absolute = timing.clone();
+                absolute.set_base(time.saturating_add(ClockTime::from_seconds(TS_LEAD_SECONDS)));
+                absolute.set_offset(ClockTime::ZERO);
+                absolute.set_stop(ClockTime::NONE);
+                *event = gst::event::Segment::builder(&absolute)
+                    .seqnum(event.seqnum())
+                    .build();
+            }
+            gst::PadProbeReturn::Ok
+        });
     }
     Ok(())
 }
@@ -287,7 +220,6 @@ pub fn video(job: &Segment, container: Container) -> Result<String> {
                 "h264parse name=access config-interval={interval} ! h264timestamper ! \
                  video/x-h264,stream-format={format},alignment=au"
             )
-            .into()
         }
         // matroskademux already supplies length-prefixed HEVC access units
         // and hvcC. Parsing them again after a seek can reinsert parameter
@@ -491,15 +423,11 @@ pub fn write(source: &Source, job: &Segment) -> Result<()> {
         .tone_map
         .map(|transfer| crate::tone::install(&pipeline, transfer, job.gpu_tone_mapping))
         .transpose()?;
-    let first = Arc::new(AtomicU64::new(u64::MAX));
     let preroll = job.transport_stream && job.start_ns > 0;
     if job.video_mode.is_copy() {
         pipeline.end_at("video_gate", job.stop_ns, None)?;
         if job.start_ns > 0 {
             random_access(&pipeline, job.start_ns)?;
-        }
-        if job.transport_stream {
-            first_pts(&pipeline, "access", first.clone())?;
         }
     } else {
         // A non-keyframe boundary may need a later reference picture.
@@ -508,9 +436,6 @@ pub fn write(source: &Source, job: &Segment) -> Result<()> {
         // The transport stream muxer takes every packet it is given.
         if preroll {
             pipeline.begin_at("decoded", job.start_ns)?;
-        }
-        if job.transport_stream {
-            first_pts(&pipeline, "decoded", first.clone())?;
         }
     }
     if job.audio.is_some() {
@@ -522,7 +447,7 @@ pub fn write(source: &Source, job: &Segment) -> Result<()> {
     }
     prepare_encoder(&pipeline, job.video_mode)?;
     if job.transport_stream {
-        absolute_time(&pipeline, &mux.pads(job.audio.is_some()), Some(&first))?;
+        absolute_time(&pipeline, &mux.pads(job.audio.is_some()))?;
     }
     pipeline.start_window(&gates, job.start_ns, job.stop_ns)?;
     let writer = io::BufWriter::new(io::stdout().lock());

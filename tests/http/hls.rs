@@ -9,6 +9,9 @@ mod hdr;
 #[path = "hls/settings.rs"]
 mod settings;
 
+#[path = "hls/transport.rs"]
+mod transport;
+
 #[cfg(unix)]
 #[path = "hls/reuse.rs"]
 mod reuse;
@@ -368,10 +371,8 @@ async fn packet_hashes(path: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Decode times of both tracks never run backwards, and video frames keep
-/// their spacing. MP4 gives strictly growing decode times; a transport stream
-/// built from presentation times alone may repeat them at the start of a piece.
-async fn verify_timing(path: &Path, strict: bool) -> Result<()> {
+/// Decode times of both tracks must increase even at HLS boundaries.
+async fn verify_timing(path: &Path) -> Result<()> {
     let packets = Command::new("ffprobe")
         .args([
             "-v",
@@ -396,11 +397,7 @@ async fn verify_timing(path: &Path, strict: bool) -> Result<()> {
         };
         if let Some(previous) = last[track] {
             assert!(
-                if strict {
-                    time > previous
-                } else {
-                    time >= previous
-                },
+                time > previous,
                 "track {track} decode times {previous} and {time}"
             );
         }
@@ -509,7 +506,7 @@ async fn verify_remux(worker: &str, name: &str, hevc: bool, transport_stream: bo
     let expected = frame_hashes(&input).await?;
     if transport_stream {
         // Whole packets from the first byte, each piece a stretch of the film.
-        assert_eq!(bytes.len() % 188, 0);
+        transport::check_continuity(&bytes);
         let single = dir.path().join("single.ts");
         for part in &parts {
             assert!(part.ends_with(".ts?audio=0"), "{part}");
@@ -553,7 +550,7 @@ async fn verify_remux(worker: &str, name: &str, hevc: bool, transport_stream: bo
             assert_eq!(a, b, "changed HEVC packet {index}");
         }
     }
-    verify_timing(&output, !transport_stream).await?;
+    verify_timing(&output).await?;
     for time in ["0.25", "5.5", "11.5"] {
         let hz = frequency(&output, time).await?;
         assert!((hz - 880.0).abs() < 5.0, "expected 880 Hz, got {hz} Hz");

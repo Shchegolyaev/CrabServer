@@ -161,7 +161,7 @@ async fn resumes_at_requested_segment_reuses_then_releases_decoder() -> Result<(
 
     let output = dir.path().join("joined.mp4");
     tokio::fs::write(&output, [&header[..], &two, &three].concat()).await?;
-    verify_timing(&output, true).await?;
+    verify_timing(&output).await?;
     assert_eq!(frame_hashes(&output).await?.len(), 100);
     for part in [three, retry] {
         tokio::fs::write(&output, [&header[..], &part].concat()).await?;

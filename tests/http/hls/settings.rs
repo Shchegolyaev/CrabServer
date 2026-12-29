@@ -56,18 +56,22 @@ async fn native_settings_merge_validate_persist_and_reset() -> Result<()> {
         .json::<Value>()
         .await?;
     assert!(remote.get("runtime").is_none());
-    server
+    let remote_write = server
         .client
         .post(server.url("/gst/settings"))
         .header("Origin", "http://prisma.ws")
         .json(&json!({"config": {"AACBitrateKbps": 256}}))
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+    assert_eq!(remote_write.status(), StatusCode::FORBIDDEN);
     let mut expected = defaults.clone();
     for (name, value) in changes.as_object().unwrap() {
         expected[name] = value.clone();
     }
+    assert_eq!(settings(&server).await?["config"], expected);
+    server
+        .query("/gst/settings", json!({"config": {"AACBitrateKbps": 256}}))
+        .await?;
     expected["AACBitrateKbps"] = json!(256);
     assert_eq!(settings(&server).await?["config"], expected);
 

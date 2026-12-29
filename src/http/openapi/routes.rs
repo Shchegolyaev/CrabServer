@@ -281,7 +281,12 @@ pub(super) const HLS: &[Route] = &[
         "HLS",
         "Инициализация плеера fMP4",
     ),
-    ("get", "/gst/{id}/seg/{name}", "HLS", "Видеосегмент fMP4"),
+    (
+        "get",
+        "/gst/{id}/seg/{name}",
+        "HLS",
+        "Видеосегмент fMP4 или MPEG-TS",
+    ),
     (
         "get",
         "/gst/{id}/subs/{name}",

@@ -145,7 +145,13 @@ fn operation(method: &str, path: &str, tag: &str, summary: &str) -> Value {
 fn ranged(path: &str) -> bool {
     matches!(
         path,
-        "/stream" | "/play/{hash}/{id}" | "/download/{size}" | "/dav/{path}" | "/files/{path}"
+        "/stream"
+            | "/play/{hash}/{id}"
+            | "/download/{size}"
+            | "/dav/{path}"
+            | "/files/{path}"
+            | "/gst/{id}/init.mp4"
+            | "/gst/{id}/seg/{name}"
     )
 }
 
@@ -239,6 +245,7 @@ fn parameters(method: &str, path: &str) -> Vec<Value> {
             query("index", true, &index);
             query("audio", false, &count);
             query("seconds", false, &count);
+            query("fmp4", false, &json!({"type": "boolean", "default": false}));
             query(
                 "sid",
                 false,
@@ -310,19 +317,23 @@ fn responses(method: &str, path: &str) -> Value {
         "/files/" => "text/html",
         _ if path.starts_with("/dlna/") => "text/xml",
         _ if path.ends_with(".m3u8") => "application/vnd.apple.mpegurl",
-        _ if path.ends_with(".mp4") || path.contains("/seg/") => "video/mp4",
+        _ if path.ends_with(".mp4") => "video/mp4",
+        _ if path.contains("/seg/") => "video/iso.segment",
         _ if ranged(path) => "application/octet-stream",
         _ => "application/json",
     };
     if !mime.is_empty() {
         let schema = match mime {
             "application/json" => json!({}),
-            "video/mp4" | "application/octet-stream" => {
+            "video/mp4" | "video/iso.segment" | "application/octet-stream" => {
                 json!({"type": "string", "format": "binary"})
             }
             _ => json!({"type": "string"}),
         };
         success["content"] = json!({(mime): {"schema": schema}});
+        if path.contains("/seg/") {
+            success["content"]["video/mp2t"] = json!({"schema": schema});
+        }
     }
     if path == "/msx/imdb/{id}" {
         entries["307"] = json!({"description": "Ссылка на изображение постера"});

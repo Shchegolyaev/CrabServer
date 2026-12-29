@@ -1758,8 +1758,9 @@
                 <label class="pref-toggle">
                   <input name="MpegTS" type="checkbox" role="switch" />
                   <span>
-                    Куски MPEG-TS для H.264
-                    <small>Штатный плеер Samsung Tizen перематывает только такой поток. Выключите, если плеер не открывает видео</small>
+                    Сегменты MPEG-TS для H.264
+                    <small id="gst-ts-hint">Помогает при перемотке на Samsung Tizen. Выключите, если плееру нужен fMP4.</small>
+                    <small id="gst-ts-unavailable" hidden>В этой установке GStreamer нет поддержки MPEG-TS. Сервер использует fMP4.</small>
                   </span>
                 </label>
               </fieldset>

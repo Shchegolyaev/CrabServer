@@ -1,11 +1,12 @@
 use std::fmt::Write;
 
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
     response::{IntoResponse, Response},
 };
 
-use super::{ApiError, App, Options, Result, encode, service, subtitles};
+use super::{ApiError, App, File, Options, Result, Session, encode, service, subtitles};
 
 const MIME: &str = "application/vnd.apple.mpegurl; charset=utf-8";
 const CAPTION_WINDOW: u32 = 60;
@@ -162,6 +163,46 @@ pub async fn video(
     Ok(render(list))
 }
 
+async fn external(session: &Session, index: usize) -> Result<(File, String)> {
+    let meta = session.active.metadata().await.map_err(ApiError::timeout)?;
+    let track = subtitles::tracks(&session.active.hash, &session.file, &meta.files)
+        .into_iter()
+        .find(|track| track.index == index)
+        .ok_or_else(ApiError::missing)?;
+    let file = meta.file(index).ok_or_else(ApiError::missing)?;
+    Ok((file.clone(), track.format))
+}
+
+fn timestamp_map(text: &str, origin: u64) -> String {
+    let (header, cues) = text.split_once("\n\n").unwrap_or((text, ""));
+    let mut output = String::with_capacity(text.len() + 64);
+    for line in header.lines() {
+        if !line.starts_with("X-TIMESTAMP-MAP=") {
+            let _ = writeln!(output, "{line}");
+        }
+    }
+    let _ = writeln!(
+        output,
+        "X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:{origin}\n"
+    );
+    output.push_str(cues);
+    output
+}
+
+fn webvtt(session: &Session, data: Bytes) -> Result<Response> {
+    let origin = session
+        .native
+        .as_ref()
+        .map_or(0, |plan| plan.subtitle_origin());
+    let data = if origin > 0 {
+        let text = std::str::from_utf8(&data).map_err(ApiError::bad)?;
+        Bytes::from(timestamp_map(text, origin))
+    } else {
+        data
+    };
+    Ok(([("content-type", "text/vtt; charset=utf-8")], data).into_response())
+}
+
 pub async fn captions(
     State(app): State<App>,
     Path((id, name)): Path<(String, String)>,
@@ -179,18 +220,11 @@ pub async fn captions(
             .strip_prefix("ext-")
             .and_then(|n| n.parse::<usize>().ok())
         {
-            let hash = &session.active.hash;
-            let meta = session.active.metadata().await.map_err(ApiError::timeout)?;
-            let tracks = subtitles::tracks(hash, &session.file, &meta.files);
-            let external = tracks
-                .iter()
-                .find(|t| t.index == ext)
-                .ok_or_else(ApiError::missing)?;
+            external(&session, ext).await?;
             let _ = writeln!(
                 list,
-                "#EXT-X-TARGETDURATION:{}\n#EXTINF:{duration:.6},\n{}",
-                duration.ceil(),
-                external.url
+                "#EXT-X-TARGETDURATION:{}\n#EXTINF:{duration:.6},\n/gst/{id}/subs/ext-{ext}.vtt",
+                duration.ceil()
             );
         } else {
             let index = track.parse::<usize>().map_err(ApiError::bad)?;
@@ -209,12 +243,19 @@ pub async fn captions(
         list.push_str("#EXT-X-ENDLIST\n");
         return Ok(render(list));
     }
-    let (index, start) = name
+    let (track, number) = name
         .strip_suffix(".vtt")
         .and_then(|name| name.split_once('-'))
         .ok_or_else(ApiError::missing)?;
-    let index = index.parse::<usize>().map_err(ApiError::bad)?;
-    let start = start.parse::<u32>().map_err(ApiError::bad)?;
+    if track == "ext" {
+        let index = number.parse::<usize>().map_err(ApiError::bad)?;
+        let (file, format) = external(&session, index).await?;
+        let text = subtitles::read_text(&app, &session.active, &file).await?;
+        let data = subtitles::to_vtt(&text, &format)?;
+        return webvtt(&session, Bytes::from(data));
+    }
+    let index = track.parse::<usize>().map_err(ApiError::bad)?;
+    let start = number.parse::<u32>().map_err(ApiError::bad)?;
     if !session.info.subtitles().any(|t| t.index == index)
         || !start.is_multiple_of(CAPTION_WINDOW)
         || f64::from(start) >= session.duration()
@@ -222,5 +263,25 @@ pub async fn captions(
         return Err(ApiError::missing());
     }
     let data = encode::captions(&app, &session, index, start, CAPTION_WINDOW).await?;
-    Ok(([("content-type", "text/vtt; charset=utf-8")], data).into_response())
+    webvtt(&session, data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webvtt_replaces_only_the_header_mapping() {
+        let input = concat!(
+            "WEBVTT Example\n",
+            "X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0\n\n",
+            "00:01.000 --> 00:02.000\nX-TIMESTAMP-MAP=cue\n",
+        );
+        let mapped = timestamp_map(input, 324_090_000);
+        assert!(mapped.starts_with(
+            "WEBVTT Example\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:324090000\n\n"
+        ));
+        assert!(mapped.ends_with("00:01.000 --> 00:02.000\nX-TIMESTAMP-MAP=cue\n"));
+        assert_eq!(timestamp_map(&mapped, 324_090_000), mapped);
+    }
 }

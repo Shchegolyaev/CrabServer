@@ -29,6 +29,19 @@ fn remux_supported(parser: &str, media_type: &str) -> bool {
     installed(parser) && handles("mp4mux", &caps)
 }
 
+fn transport_supported() -> bool {
+    // The AAC copy path needs capssetter even when the muxer itself is present.
+    let video = gst::Caps::builder("video/x-h264")
+        .field("stream-format", "byte-stream")
+        .field("alignment", "au")
+        .build();
+    let audio = gst::Caps::builder("audio/mpeg")
+        .field("mpegversion", 4i32)
+        .field("stream-format", "adts")
+        .build();
+    installed("capssetter") && handles("mpegtsmux", &video) && handles("mpegtsmux", &audio)
+}
+
 fn check() -> Result<()> {
     for name in [
         "souphttpsrc",
@@ -57,13 +70,7 @@ fn check() -> Result<()> {
         protocol: VERSION,
         continuous: installed("appsrc"),
         continuous_remux: installed("appsrc"),
-        ts_muxer: handles(
-            "mpegtsmux",
-            &gst::Caps::builder("video/x-h264")
-                .field("stream-format", "byte-stream")
-                .field("alignment", "au")
-                .build(),
-        ),
+        ts_muxer: transport_supported(),
         version: gst::version_string().to_string(),
         videotoolbox: hardware_encoders.contains(&protocol::VideoMode::VideoToolbox),
         hardware_encoders,

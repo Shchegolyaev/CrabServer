@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -87,6 +88,11 @@ def observe(pid, done):
 def fetch(player, path, box=None):
     with HTTP.open(player.base + path, timeout=90) as response:
         body = response.read()
+        if path.split("?", 1)[0].endswith(".ts"):
+            check(response.headers.get_content_type() == "video/mp2t", "Unexpected MPEG-TS type")
+            check(body and len(body) % 188 == 0, "Incomplete MPEG-TS packet")
+            check(all(byte == 0x47 for byte in body[::188]), "Lost MPEG-TS sync")
+            return len(body)
         if box:
             check(body[4:8] == box, "Unexpected fragment format")
             return len(body)
@@ -118,13 +124,16 @@ def playback(player, mode, options):
     expected_count = 12 if options.hdr and mode == "copy-h265" else 4
     check(len(parts) == expected_count, f"Expected {expected_count} segments: {playlist}")
     start = time.monotonic()
-    size = fetch(player, prefix + "/init.mp4?audio=0", b"ftyp")
+    init = re.search(r'^#EXT-X-MAP:URI="([^"]+)"', playlist, re.MULTILINE)
+    suffix = ".m4s" if init else ".ts"
+    check(all(part.split("?", 1)[0].endswith(suffix) for part in parts), "Inconsistent HLS format")
+    size = fetch(player, init.group(1), b"ftyp") if init else 0
     elapsed = []
     order = list(range(len(parts)))
     if not options.sequential:
         order[1], order[2] = order[2], order[1]
     for number in order:
-        size += fetch(player, parts[number], b"moof")
+        size += fetch(player, parts[number], b"moof" if init else None)
         elapsed.append(round(time.monotonic() - start, 3))
         start = time.monotonic()
     player.api("/gst/remove?hash=" + info["hash"])

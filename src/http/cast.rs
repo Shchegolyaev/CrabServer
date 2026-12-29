@@ -100,7 +100,11 @@ pub(super) async fn open(
             return Err(ApiError::missing());
         }
         let sid = format!("cast-{id}");
-        let query = format!("index={}&audio={}&sid={sid}", input.index, input.audio);
+        // The sender declares fMP4 to the Cast receiver for both tracks.
+        let query = format!(
+            "index={}&audio={}&sid={sid}&fmp4=true",
+            input.index, input.audio
+        );
         (
             format!("/gst/{hash}/master.m3u8?{query}"),
             Some(format!("/gst/{hash}.{sid}/")),

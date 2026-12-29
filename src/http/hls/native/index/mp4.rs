@@ -76,9 +76,70 @@ impl<'a> Runs<'a> {
     }
 }
 
-fn timestamps(stbl: &[u8], scale: u32) -> Option<Vec<u64>> {
+fn timescale(header: &[u8]) -> Option<u32> {
+    let offset = match header.first()? {
+        0 => 12,
+        1 => 20,
+        _ => return None,
+    };
+    u32_at(header, offset).filter(|scale| *scale != 0)
+}
+
+#[derive(Default)]
+struct Edit {
+    delay_ns: u64,
+    media_start: Option<i128>,
+}
+
+// An empty edit delays the first picture relative to the movie. Only a
+// single, normal-speed media edit can be represented by our linear index.
+// Fall back to transcoding for cuts, loops and non-unit playback rates.
+fn video_edit(moov: &[u8], trak: &[u8]) -> Option<Edit> {
+    let Some(edts) = find(trak, *b"edts") else {
+        return Some(Edit::default());
+    };
+    let list = find(edts, *b"elst")?;
+    let width = match list.first()? {
+        0 => 12,
+        1 => 20,
+        _ => return None,
+    };
+    let mut edits = entries(list, width)?.chunks_exact(width);
+    let media = edits.next_back()?;
+    let media_time = |entry: &[u8]| -> Option<i64> {
+        if width == 12 {
+            Some(i64::from(u32_at(entry, 4)? as i32))
+        } else {
+            Some(i64::from_be_bytes(entry[8..16].try_into().ok()?))
+        }
+    };
+    let start = media_time(media)?;
+    if start < 0 || u32_at(media, width - 4)? != 0x10000 || edits.len() > 1 {
+        return None;
+    }
+    let mut delay_ns = 0;
+    if let Some(lead) = edits.next() {
+        if media_time(lead)? != -1 {
+            return None;
+        }
+        let duration = if width == 12 {
+            u64::from(u32_at(lead, 0)?)
+        } else {
+            u64::from_be_bytes(lead[..8].try_into().ok()?)
+        };
+        let scale = timescale(find(moov, *b"mvhd")?)?;
+        let ns = u128::from(duration) * u128::from(SECOND) / u128::from(scale);
+        delay_ns = u64::try_from(ns).ok()?;
+    }
+    Some(Edit {
+        delay_ns,
+        media_start: Some(i128::from(start)),
+    })
+}
+
+fn timestamps(stbl: &[u8], scale: u32, edit: Edit) -> Option<Vec<u64>> {
     let sync = entries(find(stbl, *b"stss")?, 4)?;
-    if scale == 0 || sync.len() / 4 > MAX_ENTRIES {
+    if sync.len() / 4 > MAX_ENTRIES {
         return None;
     }
     let mut decoding = Runs::new(find(stbl, *b"stts")?)?;
@@ -105,8 +166,17 @@ fn timestamps(stbl: &[u8], scale: u32) -> Option<Vec<u64>> {
             };
         }
         let first = *origin.get_or_insert(pts);
+        // The first segment includes any audio before the first picture.
+        if times.is_empty() {
+            if edit.media_start.is_some_and(|start| start != first) {
+                return None;
+            }
+            times.push(0);
+            continue;
+        }
         let ticks = u128::try_from(pts - first).ok()?;
         let ns = u64::try_from(ticks * u128::from(SECOND) / u128::from(scale)).ok()?;
+        let ns = ns.checked_add(edit.delay_ns)?;
         if times.last().is_some_and(|last| ns <= *last) {
             return None;
         }
@@ -124,11 +194,9 @@ fn video_times(moov: &[u8]) -> Option<Vec<u64>> {
         if find(mdia, *b"hdlr")?.get(8..12)? != b"vide" {
             continue;
         }
-        let mdhd = find(mdia, *b"mdhd")?;
-        let offset = if mdhd.first() == Some(&1) { 20 } else { 12 };
-        let scale = u32_at(mdhd, offset)?;
+        let scale = timescale(find(mdia, *b"mdhd")?)?;
         let stbl = find(find(mdia, *b"minf")?, *b"stbl")?;
-        return timestamps(stbl, scale);
+        return timestamps(stbl, scale, video_edit(moov, trak)?);
     }
     None
 }
@@ -155,6 +223,32 @@ pub(super) async fn keyframes(input: &Input<'_>) -> Result<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn atom(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let length = (data.len() as u32 + 8).to_be_bytes();
+        [length.as_slice(), tag, data].concat()
+    }
+
+    #[test]
+    fn version_one_edits_use_movie_ticks_and_keep_media_ticks_separate() {
+        let mut header = vec![0; 24];
+        header[0] = 1;
+        header[20..].copy_from_slice(&90_000u32.to_be_bytes());
+        let movie = atom(b"mvhd", &header);
+        let mut list = vec![1, 0, 0, 0, 0, 0, 0, 2];
+        for (duration, start) in [(54_000u64, -1i64), (900_000, 1024)] {
+            list.extend(duration.to_be_bytes());
+            list.extend(start.to_be_bytes());
+            list.extend(0x10000u32.to_be_bytes());
+        }
+        let track = |list: &[u8]| atom(b"edts", &atom(b"elst", list));
+        let edit = video_edit(&movie, &track(&list)).unwrap();
+        assert_eq!(edit.delay_ns, 600_000_000);
+        assert_eq!(edit.media_start, Some(1024));
+        assert!(video_edit(&movie, &track(&list[..47])).is_none());
+        list[16..24].fill(0);
+        assert!(video_edit(&movie, &track(&list)).is_none());
+    }
 
     #[test]
     fn run_lengths_use_zero_based_indices_across_duration_changes() {

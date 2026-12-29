@@ -35,6 +35,21 @@ impl Source {
 
 pub struct Pipeline(pub gst::Pipeline);
 
+/// Convert the pad PTS to movie time, including MP4 edit lists. Keep negative
+/// preroll signed so it compares correctly even when a window starts at zero.
+pub fn movie_time(segment: &gst::FormattedSegment<ClockTime>, pts: ClockTime) -> Option<i128> {
+    Some(
+        i128::from(pts.nseconds()) + i128::from(segment.time()?.nseconds())
+            - i128::from(segment.start()?.nseconds()),
+    )
+}
+
+fn pad_time(pad: &gst::Pad, pts: ClockTime) -> i128 {
+    pad.sticky_event::<gst::event::Segment>(0)
+        .and_then(|event| movie_time(event.segment().downcast_ref::<ClockTime>()?, pts))
+        .unwrap_or_else(|| i128::from(pts.nseconds()))
+}
+
 impl Drop for Pipeline {
     fn drop(&mut self) {
         let _ = self.0.set_state(State::Null);
@@ -109,19 +124,7 @@ impl Pipeline {
             let Some(pts) = info.buffer().and_then(|b| b.pts()) else {
                 return gst::PadProbeReturn::Ok;
             };
-            // Edit lists in MP4 can move timestamps forward by the decoder
-            // delay. Compare them in the pad's timeline.
-            let offset = pad
-                .sticky_event::<gst::event::Segment>(0)
-                .and_then(|event| {
-                    let segment = event.segment().downcast_ref::<ClockTime>()?;
-                    Some(
-                        i128::from(segment.start()?.nseconds())
-                            - i128::from(segment.time()?.nseconds()),
-                    )
-                })
-                .unwrap_or(0);
-            if i128::from(pts.nseconds()) < i128::from(stop_ns) + offset {
+            if pad_time(pad, pts) < i128::from(stop_ns) {
                 return gst::PadProbeReturn::Ok;
             }
             info.take_buffer();
@@ -149,17 +152,7 @@ impl Pipeline {
             let Some(pts) = info.buffer().and_then(|b| b.pts()) else {
                 return gst::PadProbeReturn::Ok;
             };
-            let offset = pad
-                .sticky_event::<gst::event::Segment>(0)
-                .and_then(|event| {
-                    let segment = event.segment().downcast_ref::<ClockTime>()?;
-                    Some(
-                        i128::from(segment.start()?.nseconds())
-                            - i128::from(segment.time()?.nseconds()),
-                    )
-                })
-                .unwrap_or(0);
-            if i128::from(pts.nseconds()) + offset < i128::from(start_ns) {
+            if pad_time(pad, pts) < i128::from(start_ns) {
                 info.take_buffer();
                 return gst::PadProbeReturn::Handled;
             }

@@ -757,6 +757,9 @@ function prepareGst() {
     ? tr('Путь к модулю задаётся при запуске сервера через --gst-worker. Сейчас используется ') + caps.runtime.worker
     : tr('Версию и путь к модулю можно проверить в локальной панели на сервере.')
   const fields = gstForm.elements
+  $('gst-ts-hint').hidden = !caps.ts_muxer
+  $('gst-ts-unavailable').hidden = Boolean(caps.ts_muxer)
+  if (!caps.ts_muxer) fields.MpegTS.checked = false
   for (const option of fields.AACChannels.options) {
     option.disabled = Number(option.value) > 2 && !caps.multichannel_aac
   }

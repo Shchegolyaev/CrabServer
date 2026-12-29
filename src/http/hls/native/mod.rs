@@ -227,6 +227,7 @@ impl Worker {
         let job = plan.job(session, n);
         let start = plan.presentation_start(job.start_ns);
         let transport = plan.transport_stream;
+        let has_audio = session.info.audio_count() > 0;
         self.execute(
             Request {
                 protocol: VERSION,
@@ -239,7 +240,7 @@ impl Worker {
         .await?;
         tokio::task::spawn_blocking(move || {
             if transport {
-                Part::transport_stream(output, n)
+                Part::transport_stream(output, n, has_audio)
             } else {
                 Part::gstreamer(output, n, start)
             }
@@ -332,6 +333,16 @@ impl Plan {
             start_ns + 1_000_000_000
         } else {
             start_ns
+        }
+    }
+
+    /// Movie time zero on the 90 kHz clock used by WebVTT. mpegtsmux adds
+    /// its one-hour CLOCK_BASE to the running time supplied by the worker.
+    pub(super) fn subtitle_origin(&self) -> u64 {
+        if self.transport_stream {
+            (3600 + protocol::TS_LEAD_SECONDS) * 90_000
+        } else {
+            self.presentation_start(0) * 90_000 / 1_000_000_000
         }
     }
 

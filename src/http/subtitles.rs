@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -19,7 +19,7 @@ use super::{
     ApiError, App, Result,
     media::{Params, check_size, file_id, mime},
 };
-use crate::{config::MIB, links::hash_id, metainfo::File};
+use crate::{config::MIB, library::Active, links::hash_id, metainfo::File};
 
 static SEASON: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:s([0-9]{1,2})[ ._-]?e([0-9]{1,3})|(?:^|[^0-9a-z])([0-9]{1,2})x([0-9]{1,3})(?:[^0-9a-z]|$))").unwrap()
@@ -251,7 +251,6 @@ pub async fn subtitles(
         .find(|t| t.index == index)
         .ok_or_else(ApiError::missing)?;
     let file = meta.file(index).ok_or_else(ApiError::missing)?;
-    check_size(&app, file)?;
     let content_type = match params.get("format").map(|v| v.to_lowercase()).as_deref() {
         Some("original") => "text/plain",
         Some("vtt") | None => "text/vtt",
@@ -262,24 +261,7 @@ pub async fn subtitles(
         Some("utf8" | "utf-8" | "") | None => "utf-8",
         _ => return Err(ApiError::bad("expected UTF-8 or Windows-1251")),
     };
-    let live = app.library.start(&active).await.map_err(ApiError::busy)?;
-    active.prepare_reader(&live, None);
-    let mut reader = live
-        .reader(file, 0, file.length)
-        .await
-        .map_err(ApiError::busy)?;
-    let mut bytes = vec![0; file.length as usize];
-    tokio::time::timeout(Duration::from_secs(60), async {
-        let mut pos = 0;
-        while pos < bytes.len() {
-            pos += reader.read(&mut bytes[pos..]).await?;
-        }
-        Ok::<(), std::io::Error>(())
-    })
-    .await
-    .map_err(ApiError::timeout)?
-    .map_err(ApiError::timeout)?;
-    let mut text = decode(&bytes);
+    let mut text = read_text(&app, &active, file).await?;
     if content_type == "text/vtt" {
         text = to_vtt(&text, &track.format)?;
     }
@@ -296,6 +278,28 @@ pub async fn subtitles(
         output,
     )
         .into_response())
+}
+
+pub(super) async fn read_text(app: &App, active: &Arc<Active>, file: &File) -> Result<String> {
+    check_size(app, file)?;
+    let live = app.library.start(active).await.map_err(ApiError::busy)?;
+    active.prepare_reader(&live, None);
+    let mut reader = live
+        .reader(file, 0, file.length)
+        .await
+        .map_err(ApiError::busy)?;
+    let mut bytes = vec![0; file.length as usize];
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut pos = 0;
+        while pos < bytes.len() {
+            pos += reader.read(&mut bytes[pos..]).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(ApiError::timeout)?
+    .map_err(ApiError::timeout)?;
+    Ok(decode(&bytes))
 }
 
 fn decode(bytes: &[u8]) -> String {
@@ -320,7 +324,7 @@ fn decode(bytes: &[u8]) -> String {
     }
 }
 
-fn to_vtt(text: &str, format: &str) -> Result<String> {
+pub(super) fn to_vtt(text: &str, format: &str) -> Result<String> {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     match format {
         "srt" => Ok(format!(

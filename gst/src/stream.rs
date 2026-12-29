@@ -7,7 +7,7 @@ use std::{
     ops::Range,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -16,7 +16,7 @@ use gst::{ClockTime, prelude::*};
 use gst_app::{AppSink, AppSrc, AppSrcCallbacks};
 
 use crate::{
-    pipeline::{Pipeline, Source},
+    pipeline::{Pipeline, Source, movie_time},
     protocol::{MAX_CHUNK, MAX_SEGMENT, Segment},
     segment,
 };
@@ -42,12 +42,10 @@ impl<W: Write> Write for Chunks<W> {
 struct Track {
     sink: AppSink,
     pending: Arc<Mutex<Option<gst::Sample>>>,
-    /// True position of the first frame fed to a transport stream encoder.
-    first: Option<Arc<AtomicU64>>,
 }
 
 impl Track {
-    fn new(input: &Pipeline, name: &str, first: Option<Arc<AtomicU64>>) -> Result<Self> {
+    fn new(input: &Pipeline, name: &str) -> Result<Self> {
         let sink = input
             .element(name)?
             .downcast()
@@ -55,7 +53,6 @@ impl Track {
         Ok(Self {
             sink,
             pending: Arc::default(),
-            first,
         })
     }
 
@@ -72,7 +69,6 @@ impl Track {
             .map_err(|_| anyhow::anyhow!("missing encoder input"))?;
         let sink = self.sink.clone();
         let pending = self.pending.clone();
-        let first = self.first.clone();
         let audio = name == "audio";
         let mut closed = false;
         let callbacks = AppSrcCallbacks::builder()
@@ -97,23 +93,7 @@ impl Track {
                         // timeline, so clip these packets before muxing.
                         Some(time) if audio && time < window.start => continue,
                         Some(time) if time >= window.end => *slot = Some(sample),
-                        Some(time) => {
-                            // A transport stream encoder moves its frames far
-                            // into the future. Note where the first one really
-                            // is, the muxer moves them back.
-                            if let Some(first) = &first {
-                                let _ = first.compare_exchange(
-                                    u64::MAX,
-                                    time,
-                                    Ordering::Relaxed,
-                                    Ordering::Relaxed,
-                                );
-                            }
-                            if source.push_sample(&sample).is_ok() {
-                                return;
-                            }
-                            failed.store(true, Ordering::Relaxed);
-                        }
+                        Some(_) if source.push_sample(&sample).is_ok() => return,
                         _ => failed.store(true, Ordering::Relaxed),
                     }
                     break;
@@ -130,8 +110,7 @@ impl Track {
 fn timestamp(sample: &gst::Sample) -> Option<u64> {
     let pts = sample.buffer()?.pts()?;
     let segment = sample.segment()?.downcast_ref::<ClockTime>()?;
-    let offset = i128::from(segment.time()?.nseconds()) - i128::from(segment.start()?.nseconds());
-    Some((i128::from(pts.nseconds()) + offset).max(0) as u64)
+    u64::try_from(movie_time(segment, pts)?.max(0)).ok()
 }
 
 fn next_stop(mut input: impl Read) -> Result<Option<u64>> {
@@ -179,27 +158,18 @@ pub fn write(source: &Source, job: &Segment, mut commands: impl Read) -> Result<
     spec.push_str(mux.spec());
     let input = source.pipeline(&branches)?;
     segment::prepare_decoder(&input)?;
-    let first = Arc::new(AtomicU64::new(u64::MAX));
     if copy && job.start_ns > 0 {
         segment::random_access(&input, job.start_ns)?;
-    }
-    if job.transport_stream && copy {
-        // After the probe that drops every frame before the keyframe.
-        segment::first_pts(&input, "access", first.clone())?;
     }
     let tone = job
         .tone_map
         .map(|transfer| crate::tone::install(&input, transfer, job.gpu_tone_mapping))
         .transpose()?;
-    let frames = Track::new(
-        &input,
-        "frames",
-        (!copy && job.transport_stream).then(|| first.clone()),
-    )?;
+    let frames = Track::new(&input, "frames")?;
     let audio = job
         .audio
         .as_ref()
-        .map(|_| Track::new(&input, "packets", None))
+        .map(|_| Track::new(&input, "packets"))
         .transpose()?;
     input.start_window(&gates, job.start_ns, job.stop_ns)?;
 
@@ -214,11 +184,7 @@ pub fn write(source: &Source, job: &Segment, mut commands: impl Read) -> Result<
         let output = Pipeline::build(&spec)?;
         segment::prepare_encoder(&output, job.video_mode)?;
         if job.transport_stream {
-            // Every piece gets a fresh encoder that moves its frames again.
-            if !copy {
-                first.store(u64::MAX, Ordering::Relaxed);
-            }
-            segment::absolute_time(&output, &mux.pads(job.audio.is_some()), Some(&first))?;
+            segment::absolute_time(&output, &mux.pads(job.audio.is_some()))?;
         }
         let failed = Arc::new(AtomicBool::new(false));
         frames.attach(&output, "video", start..stop, failed.clone())?;

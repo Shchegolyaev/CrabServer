@@ -233,7 +233,10 @@ impl Hls {
         query: &Options,
         access: super::security::Access,
     ) -> Result<Arc<Session>> {
-        let config = self.config.read().clone();
+        let mut config = self.config.read().clone();
+        if query.fmp4 {
+            config.mpeg_ts = false;
+        }
         let mode = if access.viewer() {
             settings::Source::Play
         } else {
@@ -309,6 +312,7 @@ pub(super) struct Options {
     index: Option<usize>,
     audio: usize,
     seconds: u32,
+    fmp4: bool,
     sid: String,
 }
 

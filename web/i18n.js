@@ -586,8 +586,11 @@ const englishStrings = Object.freeze({
   'Перекодировать в H.264': 'Transcode to H.264',
   'Видео в AVI': 'AVI video',
   'Преобразовывать HDR в SDR': 'Convert HDR to SDR',
-  'Куски MPEG-TS для H.264': 'MPEG-TS segments for H.264',
-  'Штатный плеер Samsung Tizen перематывает только такой поток. Выключите, если плеер не открывает видео': 'The stock Samsung Tizen player seeks only in this stream. Turn off if the player cannot open the video',
+  'Сегменты MPEG-TS для H.264': 'MPEG-TS segments for H.264',
+  'Помогает при перемотке на Samsung Tizen. Выключите, если плееру нужен fMP4.':
+    'Helps with seeking on Samsung Tizen. Turn off if your player needs fMP4.',
+  'В этой установке GStreamer нет поддержки MPEG-TS. Сервер использует fMP4.':
+    'This GStreamer installation lacks MPEG-TS support. The server uses fMP4.',
   'Для обычного экрана. Сервер адаптирует яркость и цвета PQ и HLG и заново кодирует видео.':
     'For SDR displays. Adjusts PQ and HLG brightness and colors before encoding the video again.',
   'Битрейт H.264': 'H.264 bitrate',

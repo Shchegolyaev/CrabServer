@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub const VERSION: u32 = 2;
 pub const MAX_CHUNK: usize = 64 * 1024;
 pub const MAX_SEGMENT: u64 = 64 * 1024 * 1024;
+/// Headroom for decode timestamps before the first presentation timestamp.
+pub const TS_LEAD_SECONDS: u64 = 1;
 pub const AAC_RATES: &[u32] = &[
     7350, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000,
 ];

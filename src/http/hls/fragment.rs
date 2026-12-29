@@ -1,4 +1,5 @@
 mod gstreamer;
+mod transport;
 
 use std::{
     collections::VecDeque,
@@ -62,32 +63,6 @@ impl Part {
             file,
             init: Bytes::from(header),
             size: size - offset as u64,
-        })
-    }
-
-    /// A segment written by mpegtsmux: whole packets from the first byte.
-    /// The stream carries its own timestamps, nothing is rebased.
-    pub(in crate::http::hls) fn transport_stream(
-        mut file: NamedTempFile,
-        number: u32,
-    ) -> anyhow::Result<Self> {
-        let size = file.as_file().metadata()?.len();
-        ensure!(
-            (188..=64 * 1024 * 1024).contains(&size) && size.is_multiple_of(188),
-            "unexpected segment size"
-        );
-        let mut head = vec![0; size.min(64 * 1024) as usize];
-        file.rewind()?;
-        file.read_exact(&mut head)?;
-        ensure!(
-            head.chunks_exact(188).all(|packet| packet[0] == 0x47),
-            "invalid MPEG-TS output"
-        );
-        Ok(Self {
-            number,
-            file,
-            init: Bytes::new(),
-            size,
         })
     }
 }

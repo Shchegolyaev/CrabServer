@@ -164,9 +164,10 @@ impl Decoder {
         let plan = session.native.as_ref().context("missing GStreamer plan")?;
         let start = plan.presentation_start(session.start_ns(n));
         let transport = plan.transport_stream;
+        let has_audio = session.info.audio_count() > 0;
         tokio::task::spawn_blocking(move || {
             if transport {
-                Part::transport_stream(temp, n)
+                Part::transport_stream(temp, n, has_audio)
             } else {
                 Part::gstreamer(temp, n, start)
             }
