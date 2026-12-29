@@ -55,6 +55,8 @@ fn check() -> Result<()> {
         "aacparse",
         "audioconvert",
         "audioresample",
+        "volume",
+        "audiodynamic",
         "videoconvert",
         "videoscale",
         "decodebin",
